@@ -158,6 +158,8 @@ pub fn check_file_encoding_and_lines(
         });
     }
 
+    check_corrupted_cr_bytes(source_file, diags);
+
     let mut seen_code_line = false;
     for (idx, &line_start) in source_file.line_starts.iter().enumerate() {
         let line_num = idx.saturating_add(1);
@@ -198,6 +200,51 @@ pub fn check_file_encoding_and_lines(
         }
 
         seen_code_line = true;
+    }
+}
+
+/// Scans `source_file.decoded_text` for double carriage returns (`\r\r\n`) or standalone `CR`
+/// bytes (`\r` not followed by `\n`) that corrupt `cmd.exe` byte-offset label seeks (`CMD1019`).
+///
+/// # Arguments
+/// * `source_file` - Loaded [`SourceFile`].
+/// * `diags` - Destination diagnostic buffer.
+fn check_corrupted_cr_bytes(source_file: &SourceFile, diags: &mut Vec<Diagnostic>) {
+    let bytes = source_file.decoded_text.as_bytes();
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if byte == b'\r' && bytes.get(idx.saturating_add(1)) != Some(&b'\n') {
+            let cr_span = Span::new(
+                source_file.id,
+                ByteOffset(idx),
+                ByteOffset(idx.saturating_add(1)),
+            );
+            let is_double_cr = bytes.get(idx.saturating_add(1)) == Some(&b'\r');
+            let (msg, fix_desc, repl) = if is_double_cr {
+                (
+                    r"Double carriage return (`\r\r\n`) detected; extra CR bytes skew cmd.exe byte-offset label seeks.",
+                    "Remove redundant CR byte",
+                    String::new(),
+                )
+            } else {
+                (
+                    "Standalone CR byte without LF detected; cmd.exe requires clean CRLF line endings.",
+                    "Convert standalone CR to CRLF",
+                    "\r\n".to_owned(),
+                )
+            };
+            diags.push(Diagnostic {
+                rule_id: RuleId::new("CMD1019"),
+                severity: Severity::Warning,
+                message: msg.to_owned(),
+                primary_span: cr_span,
+                help: Some("Normalize all line endings to single CRLF sequences.".to_owned()),
+                fix: Some(SuggestedFix {
+                    description: fix_desc.to_owned(),
+                    span: cr_span,
+                    replacement: repl,
+                }),
+            });
+        }
     }
 }
 
@@ -267,6 +314,15 @@ pub fn convert_peg_diagnostics(peg_diags: &[PegDiagnostic], diags: &mut Vec<Diag
 
         if let Some(ref misuse) = pd.misuse_kind {
             convert_misuse_diagnostic(pd, misuse, fix, diags);
+        } else if pd.message == "The input line is too long." {
+            diags.push(Diagnostic {
+                rule_id: RuleId::new("CMD1016"),
+                severity: Severity::Error,
+                message: pd.message.clone(),
+                primary_span: pd.span,
+                help: pd.suggested_help.clone(),
+                fix,
+            });
         } else {
             let expected_str = if pd.expected.is_empty() {
                 String::new()

@@ -332,6 +332,17 @@ fn rewrite_if_condition_variable_quoting(node: &CstNode, ctx: &mut RewriteContex
     let lhs_is_quoted = word_is_already_quoted(lhs_node);
     let rhs_is_quoted = word_is_already_quoted(rhs_node);
 
+    let is_numeric_ordering = node.child_tokens().any(|t| {
+        t.kind == SyntaxKind::Keyword
+            && matches!(
+                t.text.to_ascii_uppercase().as_str(),
+                "LSS" | "LEQ" | "GTR" | "GEQ"
+            )
+    });
+    if is_numeric_ordering {
+        return node.clone();
+    }
+
     let is_double_eq = node
         .child_tokens()
         .any(|t| t.kind == SyntaxKind::OperatorToken && matches!(t.text.as_str(), "==" | "="));

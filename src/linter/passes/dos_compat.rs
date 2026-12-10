@@ -50,7 +50,12 @@ pub fn analyze_msdos_portability(
     }
 
     if config.dialect == ShellDialect::MsDos622 {
-        diags.retain(|d| !matches!(d.rule_id.as_str(), "CMD4001" | "CMD4002" | "CMD4005"));
+        diags.retain(|d| {
+            !matches!(
+                d.rule_id.as_str(),
+                "CMD4001" | "CMD4002" | "CMD4005" | "CMD4015"
+            )
+        });
     }
 
     let defined_labels: BTreeSet<String> = parsed

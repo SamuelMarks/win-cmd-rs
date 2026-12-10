@@ -1151,18 +1151,18 @@ fn test_unified_cmd_error_architecture_gate() {
     );
 }
 
-/// Verifies all 60 `wincheck` lint rules (`CMD0001`–`CMD4010` + `CMD5001`–`CMD5010`) have unique
+/// Verifies all 84 `wincheck` lint rules (`CMD0001`–`CMD4016` + `CMD5001`–`CMD5010`) have unique
 /// `RuleId`s, non-empty `--explain` documentation, and deterministic test triggers for every
 /// MS-DOS portability rule (`CMD5001`–`CMD5010`).
 #[test]
-fn test_all_sixty_lint_rules_catalog_and_dos_portability_gate() {
+fn test_all_eighty_four_lint_rules_catalog_and_dos_portability_gate() {
     use std::collections::BTreeSet;
     use win_cmd_rs::linter::{LinterConfig, RuleId, all_rule_metadata, explain_rule, lint_script};
     use win_cmd_rs::span::SourceMap;
     use win_cmd_rs::types::{CRLF, ShellDialect};
 
     let catalog = all_rule_metadata();
-    assert_eq!(catalog.len(), 60, "Expected exactly 60 lint rules");
+    assert_eq!(catalog.len(), 84, "Expected exactly 84 lint rules");
 
     let mut seen_ids = BTreeSet::new();
     let mut seen_names = BTreeSet::new();

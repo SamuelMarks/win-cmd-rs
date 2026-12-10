@@ -1,7 +1,7 @@
 //! `wincheck` — `ShellCheck`-style static analysis and linting engine for Windows Batch scripts.
 //!
 //! Decomposed into cohesive submodules:
-//! - [`rules`] — Rule catalog (`CMD0001`–`CMD4010`), [`Diagnostic`], [`LinterConfig`], [`FixApplicability`].
+//! - [`rules`] — Rule catalog (`CMD0001`–`CMD5010`), [`Diagnostic`], [`LinterConfig`], [`FixApplicability`].
 //! - [`directives`] — Inline `REM wincheck disable=...` suppression directives and encoding checks.
 //! - [`passes`] — AST/CST static analysis visitors and modular CST rewrite passes.
 //! - [`formatters`] — `TTY`, `GCC`, `JSON`, `SARIF`, and real LCS unified `diff` formatters.
@@ -22,7 +22,7 @@ pub use crate::linter::rules::{
 };
 
 use alloc::borrow::ToOwned;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -155,6 +155,17 @@ pub fn lint_decoded_script_with_vfs(
         &external_vars,
         &mut raw_diags,
     );
+    passes::syntax_ext::check_cst_backslash_quote_inversion(&cst.root, &mut raw_diags);
+    passes::expansion_ext::check_cst_unquoted_equals_arg_split(&cst.root, &mut raw_diags);
+    passes::call_graph::analyze_call_graph_and_external_labels(
+        &passes::call_graph::CallGraphContext {
+            caller_file: &sf.name,
+            parsed: &parsed,
+            exec_ctx: config.exec_context,
+            vfs,
+        },
+        &mut raw_diags,
+    );
     passes::dos_compat::analyze_msdos_portability(&sf.name, &parsed, config, &mut raw_diags);
 
     let mut filtered: Vec<Diagnostic> = raw_diags
@@ -240,19 +251,8 @@ fn collect_source_path_vars(
         let ext_cst = parse_script_cst(SourceId(0), &decoded, exec_ctx);
         let sourced_script = lower_cst_to_ast(&ext_cst);
         let mut ext_diags = Vec::new();
-        let mut ext_state = passes::AnalyzerState {
-            script_text: &decoded,
-            defined_labels: BTreeSet::new(),
-            delayed_expansion: crate::types::DelayedExpansionMode::Disabled,
-            has_setlocal: false,
-            assigned_vars: BTreeMap::new(),
-            referenced_vars: BTreeMap::new(),
-            current_block_modified_vars: BTreeSet::new(),
-            block_depth: 0,
-            in_pipeline: false,
-            after_robocopy: false,
-            diags: &mut ext_diags,
-        };
+        let mut ext_state =
+            passes::AnalyzerState::new(&decoded, BTreeSet::new(), BTreeSet::new(), &mut ext_diags);
         passes::check_statement_sequence(&sourced_script.statements, &mut ext_state);
         vars.extend(ext_state.assigned_vars.into_keys());
     }
@@ -286,7 +286,7 @@ pub fn rewrite_script(
 #[cfg(test)]
 /// Unit tests for the `wincheck` linter engine, formatters, directives, and unified diff generator.
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
     use std::fmt::Write as _;
 
     use super::*;
@@ -296,9 +296,7 @@ mod tests {
     use crate::parser::ast::SpannedWord;
     use crate::parser::cst::PegDiagnostic;
     use crate::span::{ByteOffset, Span};
-    use crate::types::{
-        BS_STR as SEP, CR_CHAR as CR, CRLF, DelayedExpansionMode, LF_CHAR as LF, TAB_CHAR as TAB,
-    };
+    use crate::types::{BS_STR as SEP, CR_CHAR as CR, CRLF, LF_CHAR as LF, TAB_CHAR as TAB};
 
     /// Verifies rule metadata, `--explain`, severity/format parsers, and Myers/LCS unified diffs.
     #[test]
@@ -692,19 +690,9 @@ mod tests {
             r#""%PLAIN%""#
         );
         let mut dummy_diags = Vec::new();
-        let mut dummy_state = AnalyzerState {
-            script_text: "",
-            diags: &mut dummy_diags,
-            defined_labels: BTreeSet::new(),
-            referenced_vars: BTreeMap::new(),
-            assigned_vars: BTreeMap::new(),
-            has_setlocal: true,
-            delayed_expansion: DelayedExpansionMode::Disabled,
-            block_depth: 0,
-            current_block_modified_vars: BTreeSet::new(),
-            in_pipeline: false,
-            after_robocopy: false,
-        };
+        let mut dummy_state =
+            AnalyzerState::new("", BTreeSet::new(), BTreeSet::new(), &mut dummy_diags);
+        dummy_state.has_setlocal = true;
         scan_word_for_var_reads(&empty_parts_word, &mut dummy_state);
         assert!(dummy_state.referenced_vars.contains_key("PLAIN"));
 
@@ -956,7 +944,7 @@ mod tests {
                 .is_ok()
         );
         let vfs_caller = format!(
-            "@echo off{CRLF}REM wincheck source-path=defs.bat{CRLF}REM wincheck source-path=C:\\root_defs.bat{CRLF}REM wincheck source-path=missing.bat{CRLF}echo \"%VFS_SHARED%\" \"%ROOT_SHARED%\"{CRLF}"
+            "@echo off{CRLF}REM wincheck source-path=defs.bat{CRLF}REM wincheck source-path=C:\\root_defs.bat{CRLF}REM wincheck source-path=missing.bat{CRLF}echo \"%VFS_SHARED:~0,1%\" \"%ROOT_SHARED%\"{CRLF}"
         );
         let (_, vfs_diags) = lint_script_with_vfs(
             "C:\\dir\\caller.bat",
@@ -972,7 +960,7 @@ mod tests {
     /// Verifies all 10 MS-DOS `COMMAND.COM` portability lint rules (`CMD5001`–`CMD5010`) and `--explain`.
     #[test]
     fn test_msdos_portability_rules_cmd5001_through_cmd5010() {
-        assert_eq!(all_rule_metadata().len(), 60);
+        assert_eq!(all_rule_metadata().len(), 84);
         for code in [
             "CMD5001", "CMD5002", "CMD5003", "CMD5004", "CMD5005", "CMD5006", "CMD5007", "CMD5008",
             "CMD5009", "CMD5010",
@@ -1051,5 +1039,489 @@ mod tests {
         let (_, inc_diags) = lint_script("-", b"set /a Z=2\r\n", &inc_cfg, &mut sm)
             .unwrap_or((SourceId(0), Vec::new()));
         assert_eq!(inc_diags.len(), 1);
+    }
+
+    /// Verifies `CMD1015`, `CMD1016`, `CMD1017`, `CMD1018`, and `CMD1019` plus auto-fixes.
+    #[test]
+    fn test_new_syntax_and_line_ending_rules_cmd1015_to_cmd1019() {
+        let mut sm = SourceMap::new();
+        let cfg = LinterConfig::default();
+        for code in ["CMD1015", "CMD1016", "CMD1017", "CMD1018", "CMD1019"] {
+            assert!(explain_rule(code).is_ok());
+        }
+
+        let overlong = format!("echo {}{CRLF}", "x".repeat(8200));
+        let script = [
+            "@echo off\r\r\n",
+            "rem lone cr\rem after lone cr",
+            &overlong,
+            "( )",
+            "( ) > out.txt",
+            "(\r\n  rem non_empty\r\n)",
+            "findstr foo ^| findstr bar",
+            "type a.txt ^> b.txt ^< c.txt ^& rem",
+            "echo literal ^| pipe",
+            "set LIT=a^|b",
+            r#"findstr "^|" a.txt"#,
+            r#"tool "say \"hi\"""#,
+            r#"tool foo\"bar" foo\%PATH%"#,
+            r#"tool plain\path "ok""#,
+            r#"awk "{ print \" > \" }""#,
+            r#"awk "{ a\"b > \" }""#,
+            r#"awk "{ print \" > out.txt \" }""#,
+            r#"awk "{ a=1 \" plain_arg"#,
+            r#"awk "{ a=1 \" | echo plain"#,
+            r#"jq "if .a == \" | \" then 1 else 0 end""#,
+            r#"echo "C:\Program Files\" & echo ok"#,
+            "echo a | echo b",
+            r#"echo ""#,
+            "",
+        ]
+        .join(CRLF);
+
+        let (_, diags) = lint_script("syn_ext.cmd", script.as_bytes(), &cfg, &mut sm)
+            .unwrap_or((SourceId(0), Vec::new()));
+        let codes: BTreeSet<&str> = diags.iter().map(|d| d.rule_id.as_str()).collect();
+        for expected in ["CMD1015", "CMD1016", "CMD1017", "CMD1018", "CMD1019"] {
+            assert!(codes.contains(expected), "Missing {expected}: {diags:?}");
+        }
+        assert!(
+            diags
+                .iter()
+                .filter(|d| d.rule_id.as_str() == "CMD1015")
+                .count()
+                >= 2
+        );
+        assert!(
+            diags
+                .iter()
+                .filter(|d| d.rule_id.as_str() == "CMD1019")
+                .count()
+                >= 2
+        );
+        let (fixed, applied) = apply_suggested_fixes(&script, &diags);
+        assert!(applied >= 4);
+        assert!(fixed.contains("(REM noop)"));
+    }
+
+    /// Verifies `CMD2015`, `CMD2016`, `CMD2017`, `CMD2018`, `CMD2019`, and `CMD2020`.
+    #[test]
+    fn test_new_expansion_rules_cmd2015_to_cmd2020() {
+        let mut sm = SourceMap::new();
+        let cfg = LinterConfig::default();
+        for code in [
+            "CMD2015", "CMD2016", "CMD2017", "CMD2018", "CMD2019", "CMD2020",
+        ] {
+            assert!(explain_rule(code).is_ok());
+        }
+
+        let script = [
+            "@echo off",
+            r#"tool "disabled^^!ok""#,
+            "endlocal",
+            "echo a | endlocal",
+            "if \"%~1\"==\"-v\" (shift & echo \"%~1\" \"%*\")",
+            "shift & echo \"%~1\"",
+            "shift && echo \"%~1\"",
+            "echo \"%~1\"",
+            r#"set "OUTER_V=outer""#,
+            "setlocal EnableDelayedExpansion",
+            r#"set "ROOT=C:\src""#,
+            "echo !ROOT! | findstr src",
+            r#"for /R "!ROOT!" %%F in (*.txt) do echo %%F"#,
+            r#"for /R "C:\src" %%F in (*.txt) do echo %%F"#,
+            "for /R %%F in (*.txt) do echo %%F",
+            r#"tool ^" "a^^!b" "a^^x" "a^!b" "a^x" "plain""#,
+            r#"if "a^^!b"=="x" echo cond_caret"#,
+            r#"findstr "odd!" a^^!b a^^x ^x "a^!b" "a^x" "a^^x" "!ROOT!" "!ROOT:~0,2!" file.txt"#,
+            r#"jq "if .a != 1 and .b != 2 then . else empty end" "!!" "! sp !""#,
+            "echo !! !=a! !a b!",
+            r#"set "TEST_BANGS=!! !=a! !a b!" & echo %TEST_BANGS%"#,
+            "(\r\n  setlocal\r\n  set \"BLK_TUN=1\"\r\n  endlocal & set \"OUT_B=%BLK_TUN%\"\r\n)",
+            "setlocal EnableDelayedExpansion",
+            r#"set "INNER_ONLY=1""#,
+            r#"endlocal & set "KEEP=!INNER_ONLY! !ROOT!""#,
+            r#"set "LOCAL_RES=done""#,
+            r#"endlocal & set "OUT=!LOCAL_RES!" & echo !OUTER_V! %LOCAL_RES%"#,
+            "",
+        ]
+        .join(CRLF);
+
+        let (_, diags) = lint_script("exp1.cmd", script.as_bytes(), &cfg, &mut sm)
+            .unwrap_or((SourceId(0), Vec::new()));
+        let codes: BTreeSet<&str> = diags.iter().map(|d| d.rule_id.as_str()).collect();
+        for expected in [
+            "CMD2015", "CMD2016", "CMD2017", "CMD2018", "CMD2019", "CMD2020", "CMD3010",
+        ] {
+            assert!(codes.contains(expected), "Missing {expected}: {diags:?}");
+        }
+        let (fixed, count) = apply_suggested_fixes(&script, &diags);
+        assert!(count >= 1);
+        assert!(fixed.contains(r#""a^!b""#));
+    }
+
+    /// Verifies `CMD2021`, `CMD2022`, `CMD2023`, `CMD2024`, and `CMD2025` plus guard tracking.
+    #[test]
+    fn test_new_expansion_rules_cmd2021_to_cmd2025() {
+        let mut sm = SourceMap::new();
+        let cfg = LinterConfig::default();
+        for code in ["CMD2021", "CMD2022", "CMD2023", "CMD2024", "CMD2025"] {
+            assert!(explain_rule(code).is_ok());
+        }
+
+        let script = [
+            "@echo off",
+            "setlocal EnableDelayedExpansion",
+            "echo %UNSET_V:~0,1% !UNSET_R:a=b! %PATH:;= %",
+            r#"set "DEF_V=hello""#,
+            "echo %DEF_V:~0,2%",
+            r#"set "DEF_V=""#,
+            "echo %DEF_V:a=b%",
+            r#"if 1==1 set "MAYBE=abc""#,
+            "if defined MAYBE echo %MAYBE:~0,1%",
+            "if not defined MAYBE (echo no) else (echo %MAYBE:~0,1%)",
+            r#"if not "%MAYBE%"=="" echo %MAYBE:~0,1%"#,
+            r#"if "" NEQ "!MAYBE!" echo !MAYBE:~0,1!"#,
+            r#"if "%MAYBE%"=="" (echo e) else (echo %MAYBE:~0,1%)"#,
+            r#"if not "%MAYBE%" NEQ "" (echo e) else (echo %MAYBE:~0,1%)"#,
+            r#"if "%%"=="" echo empty_pct"#,
+            r#"if "%MAYBE:~0,1%"=="" echo sliced_lhs"#,
+            r#"if "%A_B%"=="" echo underscore_ok"#,
+            r#"if "%A-B%"=="" echo hyphen_var"#,
+            r#"if "%MAYBE%"=="other" echo %MAYBE:~0,1%"#,
+            "if not defined EARLY_V (\r\n  exit /b 1\r\n  rem trailing_after_exit\r\n)",
+            "echo %EARLY_V:~0,1%",
+            "if not defined EARLY_SINGLE goto :eof",
+            "echo %EARLY_SINGLE:~0,1%",
+            "if not defined NON_TERM (echo warn)",
+            "echo %NON_TERM:~0,1%",
+            r#"cmake.exe -B "C:\build\" -S "%~dp0" -D "%~1" "" "%~" "%~z0" "%~q0" unquoted"#,
+            r#"copy "C:\a\" "C:\b\""#,
+            r#"call helper.cmd "C:\a\""#,
+            r#"helper.bat "C:\a\""#,
+            r#"echo "%~dp0\sub" "%~0\sub" "%~dp\sub" "%~dp0sub""#,
+            r#"set "SDIR=%~dp0""#,
+            r#"set "SDIR=%SDIR:~0,-1%""#,
+            r#"set "SDIR2=!SDIR:~0,-1!""#,
+            r#"echo %SDIR% "%SDIR%\" "%SDIR%_sub""#,
+            r#"echo "%SDIR%sub""#,
+            r#"set "JOINED=!SDIR!..""#,
+            r#"set "SDIR=C:\clean""#,
+            r#"echo "%SDIR%ok""#,
+            r#"set /a "CNT=5""#,
+            r#"if "5" GEQ "40" echo lex_bug"#,
+            r#"if "%CNT%" LSS "10" echo arith_bug"#,
+            "if %CNT% LSS \"10\" echo half_quoted_num",
+            r#"if "%MAYBE%" LSS "10" echo right_num_bug"#,
+            r#"if "!ERRORLEVEL!" GTR "0" echo err_bug"#,
+            "if %CNT% LSS 10 echo numeric_clean",
+            r#"if "%MAYBE%" LSS "zzz" echo str_lex_clean"#,
+            r#"mytool.exe --config=prod.toml FOO=bar "--ok=1" "a"=b a="b""#,
+            "mytool.exe trailing_eq=",
+            "doskey m=dir",
+            "> nul_only.txt",
+            "",
+        ]
+        .join(CRLF);
+
+        let (_, diags) = lint_script("exp2.cmd", script.as_bytes(), &cfg, &mut sm)
+            .unwrap_or((SourceId(0), Vec::new()));
+        let codes: BTreeSet<&str> = diags.iter().map(|d| d.rule_id.as_str()).collect();
+        for expected in ["CMD2021", "CMD2022", "CMD2023", "CMD2024", "CMD2025"] {
+            assert!(codes.contains(expected), "Missing {expected}: {diags:?}");
+        }
+        let (rewritten, _) = rewrite_script("if %CNT% LSS 10 echo ok\r\n", cfg.exec_context, &cfg);
+        assert_eq!(rewritten, "if %CNT% LSS 10 echo ok\r\n");
+    }
+
+    /// Verifies `CMD3012` chained `IF`/`ELSE` binding and `CMD3013` intra-file recursion checks.
+    #[test]
+    fn test_new_control_flow_rules_cmd3012_and_intra_cmd3013() {
+        let mut sm = SourceMap::new();
+        let cfg = LinterConfig::default();
+        assert!(explain_rule("CMD3012").is_ok());
+        assert!(explain_rule("CMD3013").is_ok());
+
+        let script = [
+            "@echo off",
+            "setlocal",
+            r#"if "%A%"=="1" if "%B%"=="2" (echo both) else (echo wrong)"#,
+            r#"if "%A%"=="1" if "%B%"=="2" if "%C%"=="3" (echo all) else (echo wrong)"#,
+            r#"if "%A%"=="1" if "%B%"=="2" echo no_else"#,
+            r#"if "%A%"=="1" (if "%B%"=="2" (echo b) else (echo nb)) else (echo na)"#,
+            r#"call "%~f0""#,
+            "call %0",
+            r#"call "%~z0""#,
+            r#"if "%~1"=="" call "%~f0" init"#,
+            "call",
+            "(call :dag_root)",
+            "echo a & call :dag_root",
+            "echo a && call :dag_root || call :dag_root | call :dag_root",
+            "for %%I in (1) do call :dag_root",
+            "if 1==1 (call :dag_root) else (call :dag_root)",
+            "exit /b 0 & call :dag_root",
+            ":: comment label",
+            ":dag_root",
+            "call :mid1",
+            "call :mid2",
+            "goto :eof",
+            ":mid1",
+            "call :leaf",
+            "goto :eof",
+            ":mid2",
+            "call :leaf",
+            "goto :eof",
+            ":leaf",
+            "call :eof",
+            "call :%DYN_TARGET%",
+            "if 1==0 call :dag_root",
+            "goto :eof",
+            ":sub_to_cycle",
+            "call :ping",
+            "call \"%~f0\"",
+            "goto :eof",
+            ":ping",
+            "call :pong",
+            "goto :eof",
+            ":pong",
+            "call :ping",
+            "goto :eof",
+            "",
+        ]
+        .join(CRLF);
+
+        let (_, diags) = lint_script("flow.cmd", script.as_bytes(), &cfg, &mut sm)
+            .unwrap_or((SourceId(0), Vec::new()));
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|d| d.rule_id.as_str() == "CMD3012")
+                .count(),
+            3
+        );
+        assert!(
+            diags
+                .iter()
+                .filter(|d| d.rule_id.as_str() == "CMD3013")
+                .count()
+                >= 4
+        );
+    }
+
+    /// Verifies `CMD3013` cross-file `CALL` cycles and external `:label` checks over VFS and host FS.
+    #[test]
+    fn test_cmd3013_external_labels_and_cross_file_cycles_vfs_and_host() {
+        use crate::vfs::VirtualFileSystem as _;
+        let mut sm = SourceMap::new();
+        let cfg = LinterConfig::default();
+        let mut vfs = crate::vfs::InMemoryVfs::new();
+        assert!(
+            vfs.create_dir("C:\\proj", crate::types::DirCreationDepth::CreateParents)
+                .is_ok()
+        );
+        assert!(
+            vfs.write_bytes(
+                "C:\\proj\\lib.cmd",
+                b"@echo off\r\nif 1==0 call \"nope.cmd\"\r\ncall :ok_fn\r\ncall \"missing_sub.cmd\"\r\n::not_lbl\r\n:ok_fn\r\ncall \"nope2.cmd\"\r\nexit /b 0\r\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            vfs.write_bytes("C:\\fallback.bat", b"@echo off\r\n:fb_ok\r\n")
+                .is_ok()
+        );
+        assert!(
+            vfs.write_bytes("C:\\proj\\b.cmd", b"@echo off\r\ncall \"%~dp0a.cmd\"\r\n")
+                .is_ok()
+        );
+        assert!(
+            vfs.write_bytes("C:\\proj\\self_ext.cmd", b"@echo off\r\ncall \"%~f0\"\r\n")
+                .is_ok()
+        );
+        for idx in 0..18usize {
+            let next = idx.saturating_add(1);
+            let body = format!("@echo off\r\ncall \"%~dp0d{next}.cmd\"\r\n");
+            assert!(
+                vfs.write_bytes(&format!("C:\\proj\\d{idx}.cmd"), body.as_bytes())
+                    .is_ok()
+            );
+        }
+
+        let caller_a = [
+            "@echo off",
+            r#"call "%~dp0lib.cmd" :ok_fn"#,
+            r#"call "%~dp0lib.cmd" :missing_fn"#,
+            r#"call "%~dp0lib.cmd" :eof"#,
+            r#"call "%~dp0lib.cmd" :%DYN%"#,
+            r#"call "C:\fallback.bat" :missing_fb"#,
+            r#"call "%~dp0b.cmd""#,
+            r#"call "%~dp0self_ext.cmd""#,
+            r#"call "%~dp0d0.cmd""#,
+            r#"call "%~dp0missing.cmd" :fn"#,
+            r#"call "tool.exe" :fn"#,
+            r#"call "%DYN_DIR%\x.cmd" :fn"#,
+            r#"if 1==1 call "%~dp0lib.cmd" :ok_fn"#,
+            "exit /b 0",
+            ":local_wrap",
+            r#"call "%~dp0lib.cmd" :ok_fn"#,
+            "",
+        ]
+        .join(CRLF);
+
+        let (_, vfs_diags) = lint_script_with_vfs(
+            "C:\\proj\\a.cmd",
+            caller_a.as_bytes(),
+            &cfg,
+            &mut sm,
+            Some(&vfs),
+        )
+        .unwrap_or((SourceId(0), Vec::new()));
+        assert!(
+            vfs_diags
+                .iter()
+                .filter(|d| d.rule_id.as_str() == "CMD3013")
+                .count()
+                >= 4,
+            "Got vfs_diags: {vfs_diags:?}"
+        );
+        let (_, stdin_diags) = lint_script_with_vfs(
+            "<stdin>",
+            b"call \"C:\\fallback.bat\"\r\n",
+            &cfg,
+            &mut sm,
+            Some(&vfs),
+        )
+        .unwrap_or((SourceId(0), Vec::new()));
+        assert!(!stdin_diags.iter().any(|d| d.rule_id.as_str() == "CMD3013"));
+    }
+
+    /// Verifies `CMD3013` external `:label` resolution over `std::fs` when `vfs` is `None`.
+    #[test]
+    fn test_cmd3013_external_labels_over_host_filesystem() {
+        let mut sm = SourceMap::new();
+        let cfg = LinterConfig::default();
+        let tmp = std::env::temp_dir().join(format!("wincheck_cg_{}", std::process::id()));
+        assert!(std::fs::create_dir_all(&tmp).is_ok());
+        let ext_p = tmp.join("ext.cmd");
+        assert!(std::fs::write(&ext_p, b"@echo off\r\n:real_sub\r\n").is_ok());
+        let host_caller = format!(
+            "@echo off\r\ncall \"ext.cmd\" :bad_sub\r\ncall \"{}\" :bad_abs\r\ncall \"no_such.cmd\" :x\r\n",
+            ext_p.to_string_lossy()
+        );
+        let (_, host_diags) = lint_script(
+            &tmp.join("main.cmd").to_string_lossy(),
+            host_caller.as_bytes(),
+            &cfg,
+            &mut sm,
+        )
+        .unwrap_or((SourceId(0), Vec::new()));
+        assert_eq!(
+            host_diags
+                .iter()
+                .filter(|d| d.rule_id.as_str() == "CMD3013")
+                .count(),
+            2
+        );
+        let (_, host_fb_diags) = lint_script(
+            "/nonexistent_parent_dir/main.cmd",
+            format!(
+                "@echo off\r\ncall \"{}\" :bad_fb\r\n",
+                ext_p.to_string_lossy()
+            )
+            .as_bytes(),
+            &cfg,
+            &mut sm,
+        )
+        .unwrap_or((SourceId(0), Vec::new()));
+        assert!(
+            host_fb_diags
+                .iter()
+                .any(|d| d.rule_id.as_str() == "CMD3013")
+        );
+        assert!(std::fs::remove_dir_all(&tmp).is_ok());
+    }
+
+    /// Verifies `CMD4011`–`CMD4016` (`FOR /F` options/quotes, `/` switches, `START /B`, idempotency).
+    #[test]
+    fn test_new_command_and_builtin_rules_cmd4011_to_cmd4016() {
+        let mut sm = SourceMap::new();
+        let cfg = LinterConfig::default();
+        for code in [
+            "CMD4011", "CMD4012", "CMD4013", "CMD4014", "CMD4015", "CMD4016",
+        ] {
+            assert!(explain_rule(code).is_ok());
+        }
+
+        let script = [
+            "@echo off",
+            "setlocal EnableDelayedExpansion",
+            r#"for /F "delims= tokens=1,2" %%A in ("a b") do echo %%A"#,
+            r#"for /F "delims=,; badopt" %%A in ("a,b") do echo %%A"#,
+            r#"for /F "tokens=1,2 delims= " %%A in ("a b") do echo %%A"#,
+            r#"for /F "delims=,;" %%A in ("a,b") do echo %%A"#,
+            r#"for /F "delims=, " %%A in ("a,b") do echo %%A"#,
+            r#"for /F "delims=, tokens=1" %%A in ("a,b") do echo %%A"#,
+            r#"for /F "delims=, eol=;" %%A in ("a,b") do echo %%A"#,
+            r#"for /F "delims=, skip=1" %%A in ("a,b") do echo %%A"#,
+            r#"for /F "delims=, usebackq" %%A in (`ver`) do echo %%A"#,
+            r#"for /F "tokens=1" %%A in ("a") do echo %%A"#,
+            r#"for /F %%A in ("a") do echo %%A"#,
+            r#"for /F %%A in ('"C:\Program Files\Git\git.exe" -C "C:\my repo"') do echo %%A"#,
+            r#"for /F "usebackq" %%A in (`"C:\Program Files\Git\git.exe" -C "C:\my repo"`) do echo %%A"#,
+            r#"for /F %%A in ('""C:\Program Files\Git\git.exe" -C "C:\my repo""') do echo %%A"#,
+            r#"for /F %%A in ('"C:\Program Files\Git\git.exe" --version') do echo %%A"#,
+            r#"for /F %%A in ('"C:\Program Files\Git\git.exe"') do echo %%A"#,
+            r#"copy "a/b.txt" "c\d.txt""#,
+            r#"copy "%SRC:/=\%" "!DST:/=\!" "%UNCLOSED""#,
+            r#"findstr "a/b" "clean\file.txt""#,
+            r#"findstr "pat" "dir/file.txt""#,
+            r#"findstr /C:"pat" "dir/file.txt""#,
+            r#"findstr /G:"pats.txt" "dir/file.txt""#,
+            "start /B worker.exe --run",
+            "start /B worker.exe >NUL",
+            "start /B worker.exe <NUL",
+            "start /B worker.exe 0<&1",
+            r#"start "Title" worker.exe"#,
+            r#"mkdir "C:\build""#,
+            r#"mkdir "C:\build" 2>NUL"#,
+            r#"if not exist "C:\build" mkdir "C:\build""#,
+            r#"if exist "C:\build" (echo ok) else (md "C:\build")"#,
+            r#"if not exist "C:\junc" mklink /J "C:\junc" "C:\target""#,
+            r#"if exist "C:\junc" (echo ok) else (mklink /D "C:\junc" "C:\target")"#,
+            r#"if not exist "C:\f" mklink "C:\f" "C:\target""#,
+            r#"mklink /J "C:\junc" "C:\target""#,
+            r#"set "PATH=C:\tools;%PATH%""#,
+            r#"set "PATH=!PATH!;C:\bin""#,
+            r#"set "PATH=%PATH%""#,
+            r#"set "PATH=C:\only""#,
+            r#"if not defined INIT_P set "PATH=C:\tools;%PATH%""#,
+            "",
+        ]
+        .join(CRLF);
+
+        let (_, diags) = lint_script("cmds_ext.cmd", script.as_bytes(), &cfg, &mut sm)
+            .unwrap_or((SourceId(0), Vec::new()));
+        let codes: BTreeSet<&str> = diags.iter().map(|d| d.rule_id.as_str()).collect();
+        for expected in [
+            "CMD4011", "CMD4012", "CMD4013", "CMD4014", "CMD4015", "CMD4016",
+        ] {
+            assert!(codes.contains(expected), "Missing {expected}: {diags:?}");
+        }
+        let (fixed, applied) = apply_suggested_fixes(&script, &diags);
+        assert!(applied >= 3);
+        assert!(fixed.contains("worker.exe --run <NUL"));
+
+        let dos_cfg = LinterConfig {
+            dialect: crate::types::ShellDialect::MsDos622,
+            ..LinterConfig::default()
+        };
+        let (_, dos_diags) = lint_script(
+            "dos.bat",
+            b"@echo off\r\nmd C:\\WORK\r\nset /a X=1\r\n",
+            &dos_cfg,
+            &mut sm,
+        )
+        .unwrap_or((SourceId(0), Vec::new()));
+        assert!(!dos_diags.iter().any(|d| d.rule_id.as_str() == "CMD4015"));
     }
 }

@@ -356,7 +356,7 @@ wincheck [OPTIONS] <FILES...|->
 | `-i, --include <RULES>` | Comma-separated allowlist of rule IDs (e.g., `CMD2001,CMD3007,CMD5001`). |
 | `-e, --exclude <RULES>` | Comma-separated blocklist of rule IDs (e.g., `CMD1009,CMD4006`). |
 | `--explain <CMDxxxx>` | Displays full Markdown explanation, rationale, and bad/good examples for `<CMDxxxx>`. |
-| `--list-rules` | Prints the full 60-rule catalog (`CMD0001`–`CMD5010`) with severities and summaries. |
+| `--list-rules` | Prints the full 84-rule catalog (`CMD0001`–`CMD5010`) with severities and summaries. |
 | `--diff` | Generates a Myers/LCS unified diff of CST auto-fixes without modifying files on disk. |
 | `--fix, --stdout` | Writes the CST-rewritten script for a single file (or `-` stdin) to `stdout` preserving BOM/encoding and re-lints. |
 | `--in-place` | Writes CST-rewritten scripts back to disk in place via the active VFS preserving BOM/encoding. |

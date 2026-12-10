@@ -1,14 +1,19 @@
 //! AST & CST static analysis passes and CST tree-rewriter pass modules.
 //!
-//! Contains the static analysis visitor (`analyze_parsed_script_with_externals`) covering `CMD1001`–`CMD4010`
-//! with zero `std::convert::identity` branch-masking tricks, plus the five modular CST
+//! Contains the static analysis visitor (`analyze_parsed_script_with_externals`) covering `CMD1001`–`CMD4016`
+//! with zero `std::convert::identity` branch-masking tricks, plus the modular static-analysis
+//! extension passes (`call_graph`, `commands_ext`, `expansion_ext`, `syntax_ext`) and the five CST
 //! rewrite pass implementations (`delayed_exp`, `dialect`, `dos_compat`, `quoting`, `structural`).
 
+pub mod call_graph;
+pub mod commands_ext;
 pub mod delayed_exp;
 pub mod dialect;
 pub mod dos_compat;
+pub mod expansion_ext;
 pub mod quoting;
 pub mod structural;
+pub mod syntax_ext;
 
 use alloc::borrow::ToOwned;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -18,10 +23,13 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use crate::linter::directives::WELL_KNOWN_ENV_VARS;
+use crate::linter::passes::expansion_ext::{
+    ExistGuardScope, PoppedDelayedState, SetlocalFrame, ShiftScopeState, VarDefiniteness,
+};
 use crate::linter::rules::{Diagnostic, RuleId, Severity, SuggestedFix};
 use crate::parser::ast::{
-    CommandExpr, CompoundBlock, ForStatement, ForVariant, IfCondition, IfStatement, ParsedScript,
-    RedirectionKind, SimpleCommand, SpannedWord, Statement, WordPartKind,
+    CommandExpr, ComparisonOp, CompoundBlock, ForStatement, ForVariant, IfCondition, IfStatement,
+    ParsedScript, RedirectionKind, SimpleCommand, SpannedWord, Statement, WordPartKind,
 };
 use crate::runtime::arithmetic::evaluate_set_a;
 use crate::span::Span;
@@ -58,8 +66,77 @@ pub struct AnalyzerState<'a> {
     pub in_pipeline: bool,
     /// Whether the immediately preceding statement was `ROBOCOPY`.
     pub after_robocopy: bool,
+    /// Uppercase variable names imported via `REM wincheck source-path=...`.
+    pub external_vars: BTreeSet<String>,
+    /// Active `SETLOCAL` scope stack popped by `ENDLOCAL` (`CMD2020`).
+    pub setlocal_stack: Vec<SetlocalFrame>,
+    /// Active `ENDLOCAL & ...` chain state (`Some` while evaluating commands chained after `ENDLOCAL`).
+    pub endlocal_chain: Option<PoppedDelayedState>,
+    /// Variables modified in the most recently popped `SETLOCAL` frame.
+    pub last_popped_local_vars: BTreeSet<String>,
+    /// Whether `SHIFT` has executed in the current parse-time block or `&` chain (`CMD2015`).
+    pub shift_state: ShiftScopeState,
+    /// Static variable initialization state (`DefinitelyNonEmpty` vs `PossiblyUnset`, `CMD2021`).
+    pub var_definiteness: BTreeMap<String, VarDefiniteness>,
+    /// Variables currently guarded by an enclosing `IF DEFINED` or non-empty `IF` comparison (`CMD2021`).
+    pub guarded_defined_vars: BTreeSet<String>,
+    /// Variables whose trailing backslash was stripped via `:~0,-1` (`CMD2023`).
+    pub stripped_dir_vars: BTreeSet<String>,
+    /// Variables assigned via `SET /A` integer arithmetic (`CMD2024`).
+    pub arith_vars: BTreeSet<String>,
+    /// Nesting depth inside `IF` conditional branches (`CMD4016`).
+    pub if_branch_depth: usize,
+    /// Nesting depth inside `IF` branches or `FOR` loops (`CMD2021`).
+    pub branch_or_loop_depth: usize,
+    /// Enclosing `IF [NOT] EXIST` branch scope (`CMD4015`).
+    pub exist_guard: ExistGuardScope,
     /// Accumulated diagnostics.
     pub diags: &'a mut Vec<Diagnostic>,
+}
+
+impl<'a> AnalyzerState<'a> {
+    /// Constructs a fresh [`AnalyzerState`] initialized with `defined_labels` and `external_vars`.
+    ///
+    /// # Arguments
+    /// * `script_text` - Full decoded script source text.
+    /// * `defined_labels` - Folded `:label` names defined in the script.
+    /// * `external_vars` - Uppercase variable names imported from `source-path=` files.
+    /// * `diags` - Destination diagnostic accumulator.
+    ///
+    /// # Returns
+    /// Initialized [`AnalyzerState`].
+    pub const fn new(
+        script_text: &'a str,
+        defined_labels: BTreeSet<String>,
+        external_vars: BTreeSet<String>,
+        diags: &'a mut Vec<Diagnostic>,
+    ) -> Self {
+        Self {
+            script_text,
+            defined_labels,
+            delayed_expansion: DelayedExpansionMode::Disabled,
+            has_setlocal: false,
+            assigned_vars: BTreeMap::new(),
+            referenced_vars: BTreeMap::new(),
+            current_block_modified_vars: BTreeSet::new(),
+            block_depth: 0,
+            in_pipeline: false,
+            after_robocopy: false,
+            external_vars,
+            setlocal_stack: Vec::new(),
+            endlocal_chain: None,
+            last_popped_local_vars: BTreeSet::new(),
+            shift_state: ShiftScopeState::Clean,
+            var_definiteness: BTreeMap::new(),
+            guarded_defined_vars: BTreeSet::new(),
+            stripped_dir_vars: BTreeSet::new(),
+            arith_vars: BTreeSet::new(),
+            if_branch_depth: 0,
+            branch_or_loop_depth: 0,
+            exist_guard: ExistGuardScope::Unguarded,
+            diags,
+        }
+    }
 }
 
 /// Runs all AST, control-flow, and data-flow rules (`CMD1001`–`CMD4010`) on `parsed`,
@@ -141,19 +218,7 @@ pub fn analyze_parsed_script_with_externals(
         });
     }
 
-    let mut state = AnalyzerState {
-        script_text,
-        defined_labels,
-        delayed_expansion: DelayedExpansionMode::Disabled,
-        has_setlocal: false,
-        assigned_vars: BTreeMap::new(),
-        referenced_vars: BTreeMap::new(),
-        current_block_modified_vars: BTreeSet::new(),
-        block_depth: 0,
-        in_pipeline: false,
-        after_robocopy: false,
-        diags,
-    };
+    let mut state = AnalyzerState::new(script_text, defined_labels, external_vars.clone(), diags);
 
     check_statement_sequence(&parsed.statements, &mut state);
     finalize_dataflow_diagnostics(&mut state, external_vars);
@@ -277,7 +342,17 @@ pub(super) fn check_statement_sequence(stmts: &[Statement], state: &mut Analyzer
                     });
                 }
                 seen_executable = true;
+                if state.block_depth == 0 {
+                    state.shift_state = ShiftScopeState::Clean;
+                    state.endlocal_chain = None;
+                    state.last_popped_local_vars.clear();
+                }
                 check_command_expr(expr, state);
+                if state.block_depth == 0 {
+                    state.shift_state = ShiftScopeState::Clean;
+                    state.endlocal_chain = None;
+                    state.last_popped_local_vars.clear();
+                }
                 prev_terminated = is_unconditional_terminator(expr);
             }
         }
@@ -317,11 +392,13 @@ fn check_command_expr(expr: &CommandExpr, state: &mut AnalyzerState<'_>) {
 /// * `block` - Compound block AST node.
 /// * `state` - Mutable [`AnalyzerState`].
 fn check_compound_block(block: &CompoundBlock, state: &mut AnalyzerState<'_>) {
+    syntax_ext::check_empty_compound_block(block, state.diags);
     for redir in &block.redirections {
         match &redir.kind {
             RedirectionKind::ReadFromFile(target)
             | RedirectionKind::WriteTruncate(target)
             | RedirectionKind::WriteAppend(target) => {
+                check_word_extended(target, state);
                 scan_word_for_var_reads(target, state);
                 check_unquoted_var_or_param(target, "redirection", state);
             }
@@ -339,12 +416,106 @@ fn check_compound_block(block: &CompoundBlock, state: &mut AnalyzerState<'_>) {
     }
 }
 
+/// Inspects a [`SpannedWord`] for post-`SHIFT` positional parameter reads (`CMD2015`) and
+/// malformed `%~dp0\` / stripped-directory path joins (`CMD2023`).
+///
+/// # Arguments
+/// * `word` - [`SpannedWord`] to check.
+/// * `state` - Mutable [`AnalyzerState`].
+fn check_word_extended(word: &SpannedWord, state: &mut AnalyzerState<'_>) {
+    expansion_ext::check_word_positional_after_shift(word, state.shift_state, state.diags);
+    expansion_ext::check_malformed_dir_path_join(
+        &word.text,
+        word.span,
+        &state.stripped_dir_vars,
+        state.diags,
+    );
+}
+
+/// Branch polarity indicating where a variable is known to be defined in an `IF` statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardPolarity {
+    /// Variable is guaranteed defined inside `then_branch`.
+    DefinedInThen,
+    /// Variable is guaranteed defined inside `else_branch` (or after `IF` if `then_branch` terminates).
+    DefinedInElse,
+}
+
+/// Extracts an optional `(VAR_UPPER, GuardPolarity)` from an `IF` condition (`IF DEFINED VAR` or
+/// `IF [NOT] "%VAR%"==""` / `"!VAR!"==""`).
+///
+/// # Arguments
+/// * `if_stmt` - [`IfStatement`] node.
+///
+/// # Returns
+/// `Some((uppercase_var_name, polarity))` when `if_stmt` tests variable non-emptiness.
+#[must_use]
+fn extract_if_defined_guard(if_stmt: &IfStatement) -> Option<(String, GuardPolarity)> {
+    match &if_stmt.condition {
+        IfCondition::Defined { var_name } => {
+            let polarity = match if_stmt.negated {
+                NegationMode::Normal => GuardPolarity::DefinedInThen,
+                NegationMode::Negated => GuardPolarity::DefinedInElse,
+            };
+            Some((var_name.unquoted().to_ascii_uppercase(), polarity))
+        }
+        IfCondition::Compare {
+            left, op, right, ..
+        } if matches!(
+            op,
+            ComparisonOp::DoubleEquals | ComparisonOp::Equ | ComparisonOp::Neq
+        ) =>
+        {
+            let var_opt = if right.unquoted().is_empty() {
+                extract_plain_var_ident(left.unquoted())
+            } else if left.unquoted().is_empty() {
+                extract_plain_var_ident(right.unquoted())
+            } else {
+                None
+            }?;
+            let is_neq_empty = (*op == ComparisonOp::Neq
+                && if_stmt.negated == NegationMode::Normal)
+                || (*op != ComparisonOp::Neq && if_stmt.negated == NegationMode::Negated);
+            let polarity = if is_neq_empty {
+                GuardPolarity::DefinedInThen
+            } else {
+                GuardPolarity::DefinedInElse
+            };
+            Some((var_opt, polarity))
+        }
+        IfCondition::ErrorLevel { .. }
+        | IfCondition::Exist { .. }
+        | IfCondition::CmdExtVersion { .. }
+        | IfCondition::Compare { .. } => None,
+    }
+}
+
+/// Extracts an uppercase plain variable name from `%VAR%` or `!VAR!` (without `:` modifiers).
+///
+/// # Arguments
+/// * `unq` - Unquoted operand string.
+///
+/// # Returns
+/// `Some(UPPER_NAME)` if `unq` is a single `%VAR%` or `!VAR!` token.
+#[must_use]
+fn extract_plain_var_ident(unq: &str) -> Option<String> {
+    let inner = unq
+        .strip_prefix('%')
+        .and_then(|s| s.strip_suffix('%'))
+        .or_else(|| unq.strip_prefix('!').and_then(|s| s.strip_suffix('!')))?;
+    (!inner.is_empty()
+        && !inner.contains(':')
+        && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    .then(|| inner.to_ascii_uppercase())
+}
+
 /// Analyzes an [`IfStatement`] (`CMD1005`, `CMD2003`, `CMD3007`, `CMD3008`, `CMD3011`).
 ///
 /// # Arguments
 /// * `if_stmt` - `IF` statement AST node.
 /// * `state` - Mutable [`AnalyzerState`].
 fn check_if_statement(if_stmt: &IfStatement, state: &mut AnalyzerState<'_>) {
+    call_graph::check_chained_if_else_binding(if_stmt, state.diags);
     if if_stmt.has_dangling_else {
         state.diags.push(Diagnostic {
             rule_id: RuleId::new("CMD1005"),
@@ -356,12 +527,29 @@ fn check_if_statement(if_stmt: &IfStatement, state: &mut AnalyzerState<'_>) {
         });
     }
 
+    let cond_end = if_stmt.then_branch.span().start;
+    let cond_span = Span::new(if_stmt.span.source_id, if_stmt.span.start, cond_end);
+    let cond_raw = state
+        .script_text
+        .get(cond_span.start.0..cond_span.end.0)
+        .unwrap_or("");
+    expansion_ext::check_quoted_double_caret_bang_in_slice(
+        cond_raw,
+        cond_span,
+        state.delayed_expansion,
+        state.diags,
+    );
+
     match &if_stmt.condition {
         IfCondition::ErrorLevel {
             threshold,
             raw_token,
-        } => check_if_errorlevel_condition(if_stmt, *threshold, raw_token, state),
+        } => {
+            check_word_extended(raw_token, state);
+            check_if_errorlevel_condition(if_stmt, *threshold, raw_token, state);
+        }
         IfCondition::Exist { path_pattern } => {
+            check_word_extended(path_pattern, state);
             scan_word_for_var_reads(path_pattern, state);
             check_unquoted_var_or_param(path_pattern, "IF EXIST", state);
         }
@@ -374,41 +562,142 @@ fn check_if_statement(if_stmt: &IfStatement, state: &mut AnalyzerState<'_>) {
                 .push(var_name.span);
         }
         IfCondition::CmdExtVersion { raw_token, .. } => {
+            check_word_extended(raw_token, state);
             scan_word_for_var_reads(raw_token, state);
         }
-        IfCondition::Compare { left, right, .. } => {
+        IfCondition::Compare {
+            left, op, right, ..
+        } => {
+            check_word_extended(left, state);
+            check_word_extended(right, state);
             scan_word_for_var_reads(left, state);
             scan_word_for_var_reads(right, state);
+            expansion_ext::check_quoted_numeric_if_comparison(
+                left,
+                *op,
+                right,
+                if_stmt.span,
+                &state.arith_vars,
+                state.diags,
+            );
 
-            for side in [left, right] {
-                if !side.quoted && side.text.contains(['%', '!']) {
-                    let smart_repl = smart_quoted_word_replacement(side);
-                    state.diags.push(Diagnostic {
-                        rule_id: RuleId::new("CMD2003"),
-                        severity: Severity::Warning,
-                        message: format!(
-                            "Unquoted operand `{}` in `IF` comparison will cause a syntax error if empty or containing spaces.",
-                            side.text
-                        ),
-                        primary_span: side.span,
-                        help: Some(r#"Quote both operands in `IF` comparisons: `IF "%VAR%"=="value"`."#.to_owned()),
-                        fix: Some(SuggestedFix {
-                            description: "Wrap operand in double quotes".to_owned(),
-                            span: side.span,
-                            replacement: smart_repl,
-                        }),
-                    });
+            let is_numeric_ordering = matches!(
+                op,
+                ComparisonOp::Lss | ComparisonOp::Leq | ComparisonOp::Gtr | ComparisonOp::Geq
+            );
+            if !is_numeric_ordering {
+                for side in [left, right] {
+                    if !side.quoted && side.text.contains(['%', '!']) {
+                        let smart_repl = smart_quoted_word_replacement(side);
+                        state.diags.push(Diagnostic {
+                            rule_id: RuleId::new("CMD2003"),
+                            severity: Severity::Warning,
+                            message: format!(
+                                "Unquoted operand `{}` in `IF` comparison will cause a syntax error if empty or containing spaces.",
+                                side.text
+                            ),
+                            primary_span: side.span,
+                            help: Some(r#"Quote both operands in `IF` comparisons: `IF "%VAR%"=="value"`."#.to_owned()),
+                            fix: Some(SuggestedFix {
+                                description: "Wrap operand in double quotes".to_owned(),
+                                span: side.span,
+                                replacement: smart_repl,
+                            }),
+                        });
+                    }
                 }
             }
         }
     }
 
+    check_if_branches_with_guards(if_stmt, state);
+}
+
+/// Evaluates the `then` and optional `ELSE` branches of `if_stmt` while tracking `IF DEFINED` /
+/// `IF [NOT] EXIST` guard scopes (`CMD2021`, `CMD4015`).
+///
+/// # Arguments
+/// * `if_stmt` - `IF` statement AST node.
+/// * `state` - Mutable [`AnalyzerState`].
+fn check_if_branches_with_guards(if_stmt: &IfStatement, state: &mut AnalyzerState<'_>) {
+    let guard_info = extract_if_defined_guard(if_stmt);
+    let saved_guarded = state.guarded_defined_vars.clone();
+    let saved_exist = state.exist_guard;
+    let (then_exist, else_exist) = if matches!(if_stmt.condition, IfCondition::Exist { .. }) {
+        match if_stmt.negated {
+            NegationMode::Normal => (
+                ExistGuardScope::InsideIfExist,
+                ExistGuardScope::InsideIfNotExist,
+            ),
+            NegationMode::Negated => (
+                ExistGuardScope::InsideIfNotExist,
+                ExistGuardScope::InsideIfExist,
+            ),
+        }
+    } else {
+        (saved_exist, saved_exist)
+    };
+
     state.block_depth = state.block_depth.saturating_add(1);
-    check_command_expr(&if_stmt.then_branch, state);
-    if let Some(else_expr) = &if_stmt.else_branch {
-        check_command_expr(else_expr, state);
+    state.if_branch_depth = state.if_branch_depth.saturating_add(1);
+    state.branch_or_loop_depth = state.branch_or_loop_depth.saturating_add(1);
+
+    if let Some((ref g_var, GuardPolarity::DefinedInThen)) = guard_info {
+        state.guarded_defined_vars.insert(g_var.clone());
     }
+    state.exist_guard = then_exist;
+    check_command_expr(&if_stmt.then_branch, state);
+    state.guarded_defined_vars.clone_from(&saved_guarded);
+
+    if let Some(else_expr) = &if_stmt.else_branch {
+        if let Some((ref g_var, GuardPolarity::DefinedInElse)) = guard_info {
+            state.guarded_defined_vars.insert(g_var.clone());
+        }
+        state.exist_guard = else_exist;
+        check_command_expr(else_expr, state);
+        state.guarded_defined_vars.clone_from(&saved_guarded);
+    }
+
+    state.exist_guard = saved_exist;
+    state.branch_or_loop_depth = state.branch_or_loop_depth.saturating_sub(1);
+    state.if_branch_depth = state.if_branch_depth.saturating_sub(1);
     state.block_depth = state.block_depth.saturating_sub(1);
+
+    if let Some((g_var, GuardPolarity::DefinedInElse)) = guard_info
+        && if_stmt.else_branch.is_none()
+        && branch_unconditionally_terminates(&if_stmt.then_branch)
+    {
+        state
+            .var_definiteness
+            .insert(g_var, VarDefiniteness::DefinitelyNonEmpty);
+    }
+}
+
+/// Checks whether an `IF` branch unconditionally exits or jumps (`GOTO` / `EXIT`), either directly
+/// or as the final command of a parenthesized `( ... )` block.
+///
+/// # Arguments
+/// * `expr` - Branch [`CommandExpr`].
+///
+/// # Returns
+/// `true` if `expr` never falls through sequentially.
+#[must_use]
+fn branch_unconditionally_terminates(expr: &CommandExpr) -> bool {
+    if is_unconditional_terminator(expr) {
+        return true;
+    }
+    if let CommandExpr::Block(blk) = expr {
+        return blk
+            .body
+            .iter()
+            .rev()
+            .find_map(|st| match st {
+                Statement::Command(c) => Some(is_unconditional_terminator(c)),
+                Statement::Empty(_) | Statement::Rem(_) | Statement::Label(_) => None,
+            })
+            .unwrap_or(false);
+    }
+    false
 }
 
 /// Checks `IF ERRORLEVEL` rules (`CMD3007`, `CMD3008`, `CMD3011`).
@@ -528,13 +817,34 @@ fn check_for_statement(for_stmt: &ForStatement, state: &mut AnalyzerState<'_>) {
         }
     }
 
+    expansion_ext::check_for_r_delayed_root(for_stmt, state.diags);
+    commands_ext::check_for_f_extended_rules(for_stmt, state.script_text, state.diags);
+
+    let for_hdr_end = for_stmt.body.span().start;
+    let hdr_span = Span::new(for_stmt.span.source_id, for_stmt.span.start, for_hdr_end);
+    let hdr_raw = state
+        .script_text
+        .get(hdr_span.start.0..hdr_span.end.0)
+        .unwrap_or("");
+    expansion_ext::check_quoted_double_caret_bang_in_slice(
+        hdr_raw,
+        hdr_span,
+        state.delayed_expansion,
+        state.diags,
+    );
+
     for w in &for_stmt.in_set {
+        check_word_extended(w, state);
         scan_word_for_var_reads(w, state);
     }
 
+    let saved_guarded = state.guarded_defined_vars.clone();
     state.block_depth = state.block_depth.saturating_add(1);
+    state.branch_or_loop_depth = state.branch_or_loop_depth.saturating_add(1);
     check_command_expr(&for_stmt.body, state);
+    state.branch_or_loop_depth = state.branch_or_loop_depth.saturating_sub(1);
     state.block_depth = state.block_depth.saturating_sub(1);
+    state.guarded_defined_vars = saved_guarded;
 }
 
 /// Analyzes a [`SimpleCommand`] across all command-specific lint rules.
@@ -546,41 +856,47 @@ fn check_simple_command(simple: &SimpleCommand, state: &mut AnalyzerState<'_>) {
     let prog_upper = simple.program.unquoted().to_ascii_uppercase();
     state.after_robocopy = prog_upper == "ROBOCOPY";
 
-    scan_word_for_var_reads(&simple.program, state);
-    if prog_upper != "SET" {
-        for arg in &simple.arguments {
-            scan_word_for_var_reads(arg, state);
-        }
-    }
-    for redir in &simple.redirections {
-        match &redir.kind {
-            RedirectionKind::ReadFromFile(target)
-            | RedirectionKind::WriteTruncate(target)
-            | RedirectionKind::WriteAppend(target) => {
-                scan_word_for_var_reads(target, state);
-                check_unquoted_var_or_param(target, "redirection", state);
-            }
-            RedirectionKind::DuplicateOutput(_) | RedirectionKind::DuplicateInput(_) => {}
-        }
-    }
-    check_double_quoted_positional_params(&simple.arguments, state);
+    let raw_cmd_slice = state
+        .script_text
+        .get(simple.span.start.0..simple.span.end.0)
+        .unwrap_or("");
+    expansion_ext::check_quoted_double_caret_bang_in_slice(
+        raw_cmd_slice,
+        simple.span,
+        state.delayed_expansion,
+        state.diags,
+    );
+
+    check_simple_command_args_and_redirs(simple, &prog_upper, state);
+    syntax_ext::check_escaped_pipe_or_redir(simple, &prog_upper, state.diags);
+    expansion_ext::check_unescaped_bang_in_command_args(
+        simple,
+        &prog_upper,
+        state.script_text,
+        state.delayed_expansion,
+        state.diags,
+    );
+    expansion_ext::check_trailing_backslash_in_external_quoted_arg(
+        simple,
+        &prog_upper,
+        state.diags,
+    );
+    commands_ext::check_forward_slash_in_builtin_paths(simple, &prog_upper, state.diags);
+    commands_ext::check_mkdir_and_mklink_idempotency(
+        simple,
+        &prog_upper,
+        state.exist_guard,
+        state.diags,
+    );
 
     match prog_upper.as_str() {
-        "SETLOCAL" => {
-            state.has_setlocal = true;
-            if state.in_pipeline {
-                emit_pipe_mutation_warning(simple.span, "SETLOCAL", state);
-            }
-            for arg in &simple.arguments {
-                if arg
-                    .unquoted()
-                    .eq_ignore_ascii_case("ENABLEDELAYEDEXPANSION")
-                {
-                    state.delayed_expansion = DelayedExpansionMode::Enabled;
-                } else {
-                    state.delayed_expansion = DelayedExpansionMode::Disabled;
-                }
-            }
+        "SETLOCAL" => handle_setlocal_command(simple, state),
+        "ENDLOCAL" => handle_endlocal_command(simple, state),
+        "SHIFT" => {
+            state.shift_state = ShiftScopeState::ShiftedInCurrentUnit;
+        }
+        "START" => {
+            commands_ext::check_start_b_missing_stdin_nul(simple, state.script_text, state.diags);
         }
         "SET" => {
             if state.in_pipeline {
@@ -627,6 +943,99 @@ fn check_simple_command(simple: &SimpleCommand, state: &mut AnalyzerState<'_>) {
             }
         }
     }
+}
+
+/// Scans a [`SimpleCommand`]'s program, arguments, and redirection targets for variable reads and
+/// positional-parameter hazards.
+///
+/// # Arguments
+/// * `simple` - [`SimpleCommand`] AST node.
+/// * `prog_upper` - Uppercase program name.
+/// * `state` - Mutable [`AnalyzerState`].
+fn check_simple_command_args_and_redirs(
+    simple: &SimpleCommand,
+    prog_upper: &str,
+    state: &mut AnalyzerState<'_>,
+) {
+    check_word_extended(&simple.program, state);
+    scan_word_for_var_reads(&simple.program, state);
+    for arg in &simple.arguments {
+        expansion_ext::check_word_positional_after_shift(arg, state.shift_state, state.diags);
+        if prog_upper != "SET" {
+            expansion_ext::check_malformed_dir_path_join(
+                &arg.text,
+                arg.span,
+                &state.stripped_dir_vars,
+                state.diags,
+            );
+            scan_word_for_var_reads(arg, state);
+        }
+    }
+    for redir in &simple.redirections {
+        match &redir.kind {
+            RedirectionKind::ReadFromFile(target)
+            | RedirectionKind::WriteTruncate(target)
+            | RedirectionKind::WriteAppend(target) => {
+                check_word_extended(target, state);
+                scan_word_for_var_reads(target, state);
+                check_unquoted_var_or_param(target, "redirection", state);
+            }
+            RedirectionKind::DuplicateOutput(_) | RedirectionKind::DuplicateInput(_) => {}
+        }
+    }
+    check_double_quoted_positional_params(&simple.arguments, state);
+}
+
+/// Updates [`AnalyzerState`] for a `SETLOCAL` command (`CMD3006`, `SETLOCAL` scope stack).
+///
+/// # Arguments
+/// * `simple` - `SETLOCAL` [`SimpleCommand`].
+/// * `state` - Mutable [`AnalyzerState`].
+fn handle_setlocal_command(simple: &SimpleCommand, state: &mut AnalyzerState<'_>) {
+    state.has_setlocal = true;
+    state.setlocal_stack.push(SetlocalFrame {
+        previous_delayed_expansion: state.delayed_expansion,
+        local_modified_vars: BTreeSet::new(),
+    });
+    if state.in_pipeline {
+        emit_pipe_mutation_warning(simple.span, "SETLOCAL", state);
+    }
+    for arg in &simple.arguments {
+        if arg
+            .unquoted()
+            .eq_ignore_ascii_case("ENABLEDELAYEDEXPANSION")
+        {
+            state.delayed_expansion = DelayedExpansionMode::Enabled;
+        } else {
+            state.delayed_expansion = DelayedExpansionMode::Disabled;
+        }
+    }
+}
+
+/// Updates [`AnalyzerState`] for an `ENDLOCAL` command (`CMD2019`, `CMD2020`, `CMD3006`).
+///
+/// # Arguments
+/// * `simple` - `ENDLOCAL` [`SimpleCommand`].
+/// * `state` - Mutable [`AnalyzerState`].
+fn handle_endlocal_command(simple: &SimpleCommand, state: &mut AnalyzerState<'_>) {
+    if state.in_pipeline {
+        emit_pipe_mutation_warning(simple.span, "ENDLOCAL", state);
+    }
+    let prev_del = state.delayed_expansion;
+    if let Some(frame) = state.setlocal_stack.pop() {
+        state.delayed_expansion = frame.previous_delayed_expansion;
+        state.last_popped_local_vars = frame.local_modified_vars;
+    } else {
+        state.last_popped_local_vars.clear();
+    }
+    let popped_state = if prev_del == DelayedExpansionMode::Enabled
+        && state.delayed_expansion == DelayedExpansionMode::Disabled
+    {
+        PoppedDelayedState::DisabledByEndlocal
+    } else {
+        PoppedDelayedState::UnchangedOrStillEnabled
+    };
+    state.endlocal_chain = Some(popped_state);
 }
 
 /// Emits `CMD2007` when standalone `"%1"`..`"%9"` arguments risk doubling caller quotes.
@@ -768,7 +1177,9 @@ fn check_set_command(simple: &SimpleCommand, state: &mut AnalyzerState<'_>) {
             .map(str::trim)
             .filter(|s| !s.is_empty() && unquoted.contains('='))
         {
-            record_var_assignment(&var_name.to_ascii_uppercase(), simple.span, state);
+            let clean_p = var_name.to_ascii_uppercase();
+            record_var_definiteness_non_empty(&clean_p, state);
+            record_var_assignment(&clean_p, simple.span, state);
         }
         return;
     }
@@ -781,8 +1192,63 @@ fn check_set_command(simple: &SimpleCommand, state: &mut AnalyzerState<'_>) {
     let raw_name = unquoted.get(..eq_idx).unwrap_or("");
     let raw_val = unquoted.get(eq_idx.saturating_add(1)..).unwrap_or("");
 
+    expansion_ext::check_malformed_dir_path_join(
+        raw_val,
+        simple.raw_tail_span,
+        &state.stripped_dir_vars,
+        state.diags,
+    );
     scan_text_for_var_reads(raw_val, simple.raw_tail_span, state);
 
+    let clean_target_upper = raw_name.trim().to_ascii_uppercase();
+    commands_ext::check_unguarded_path_append(
+        &clean_target_upper,
+        raw_val,
+        simple.span,
+        state.if_branch_depth,
+        state.diags,
+    );
+    let val_trimmed = raw_val.trim();
+    if val_trimmed.ends_with(":~0,-1%") || val_trimmed.ends_with(":~0,-1!") {
+        state.stripped_dir_vars.insert(clean_target_upper.clone());
+    } else {
+        state.stripped_dir_vars.remove(&clean_target_upper);
+    }
+    if val_trimmed.is_empty() {
+        state
+            .var_definiteness
+            .insert(clean_target_upper.clone(), VarDefiniteness::PossiblyUnset);
+        state.guarded_defined_vars.remove(&clean_target_upper);
+    } else {
+        record_var_definiteness_non_empty(&clean_target_upper, state);
+    }
+
+    let set_form = if is_quoted_set {
+        SetSyntaxForm::QuotedSet
+    } else {
+        SetSyntaxForm::UnquotedSet
+    };
+    emit_set_whitespace_warnings(simple, raw, raw_name, raw_val, set_form, state);
+    check_set_caret_and_shadowing(simple, raw_name, set_form, state);
+}
+
+/// Checks `SET` assignments for space before `=` (`CMD2005`) and trailing unquoted whitespace (`CMD2004`).
+///
+/// # Arguments
+/// * `simple` - `SET` [`SimpleCommand`].
+/// * `raw` - Raw tail text following `SET`.
+/// * `raw_name` - Raw left-hand variable name slice.
+/// * `raw_val` - Raw right-hand value slice.
+/// * `set_form` - Whether the assignment used `SET "VAR=val"` or `SET VAR=val`.
+/// * `state` - Mutable [`AnalyzerState`].
+fn emit_set_whitespace_warnings(
+    simple: &SimpleCommand,
+    raw: &str,
+    raw_name: &str,
+    raw_val: &str,
+    set_form: SetSyntaxForm,
+    state: &mut AnalyzerState<'_>,
+) {
     if raw_name.ends_with(' ') {
         let clean_name = raw_name.trim();
         let clean_val = raw_val.trim();
@@ -807,7 +1273,7 @@ fn check_set_command(simple: &SimpleCommand, state: &mut AnalyzerState<'_>) {
         .get(simple.span.start.0..)
         .and_then(|s| s.lines().next())
         .map_or(raw, |l| l.trim_end_matches(CR));
-    if !is_quoted_set
+    if set_form == SetSyntaxForm::UnquotedSet
         && [raw, raw_set_line_tail]
             .into_iter()
             .any(|s| s.ends_with([' ', TAB]))
@@ -829,13 +1295,6 @@ fn check_set_command(simple: &SimpleCommand, state: &mut AnalyzerState<'_>) {
             }),
         });
     }
-
-    let set_form = if is_quoted_set {
-        SetSyntaxForm::QuotedSet
-    } else {
-        SetSyntaxForm::UnquotedSet
-    };
-    check_set_caret_and_shadowing(simple, raw_name, set_form, state);
 }
 
 /// Quoting form used on a `SET` assignment (`SET VAR=val` vs `SET "VAR=val"`).
@@ -962,7 +1421,28 @@ fn check_set_arithmetic(simple: &SimpleCommand, trimmed: &str, state: &mut Analy
         });
     }
     for k in assigned_in_a {
+        state.arith_vars.insert(k.clone());
+        record_var_definiteness_non_empty(&k, state);
         record_var_assignment(&k, simple.span, state);
+    }
+}
+
+/// Updates `var_definiteness` and `guarded_defined_vars` for a non-empty variable assignment.
+///
+/// # Arguments
+/// * `var_upper` - Uppercase variable name.
+/// * `state` - Mutable [`AnalyzerState`].
+fn record_var_definiteness_non_empty(var_upper: &str, state: &mut AnalyzerState<'_>) {
+    if state.branch_or_loop_depth == 0 {
+        state
+            .var_definiteness
+            .insert(var_upper.to_owned(), VarDefiniteness::DefinitelyNonEmpty);
+    } else {
+        state
+            .var_definiteness
+            .entry(var_upper.to_owned())
+            .or_insert(VarDefiniteness::PossiblyUnset);
+        state.guarded_defined_vars.insert(var_upper.to_owned());
     }
 }
 
@@ -988,6 +1468,9 @@ fn record_var_assignment(var_upper: &str, span: Span, state: &mut AnalyzerState<
         .entry(var_upper.to_owned())
         .or_default()
         .push((span, false));
+    if let Some(top_frame) = state.setlocal_stack.last_mut() {
+        top_frame.local_modified_vars.insert(var_upper.to_owned());
+    }
     if state.block_depth > 0 {
         state
             .current_block_modified_vars
@@ -1394,6 +1877,21 @@ fn scan_text_for_var_reads(text: &str, span: Span, state: &mut AnalyzerState<'_>
                         .push(span);
 
                     if state.block_depth > 0 && state.current_block_modified_vars.contains(&upper) {
+                        if state.endlocal_chain.is_some() {
+                            state.diags.push(Diagnostic {
+                                rule_id: RuleId::new("CMD2020"),
+                                severity: Severity::Error,
+                                message: format!(
+                                    "`ENDLOCAL` inside a `( ... )` block cannot tunnel `%{var_name}%` because `%{var_name}%` expanded to its pre-block value."
+                                ),
+                                primary_span: span,
+                                help: Some(
+                                    "Move `ENDLOCAL & SET ...` after a top-level `:label` outside `( ... )`."
+                                        .to_owned(),
+                                ),
+                                fix: None,
+                            });
+                        }
                         state.diags.push(Diagnostic {
                             rule_id: RuleId::new("CMD2001"),
                             severity: Severity::Error,
@@ -1406,6 +1904,10 @@ fn scan_text_for_var_reads(text: &str, span: Span, state: &mut AnalyzerState<'_>
                             )),
                             fix: None,
                         });
+                    }
+
+                    if inner.contains(':') {
+                        check_colon_modifier_on_var(&upper, &inner, span, state);
                     }
 
                     if state.block_depth > 0
@@ -1461,21 +1963,64 @@ fn scan_delayed_var_reads(chars: &[char], span: Span, state: &mut AnalyzerState<
                 .iter()
                 .collect();
             let var_name = inner.split(':').next().unwrap_or("").trim();
-            let upper = var_name.to_ascii_uppercase();
-            state.referenced_vars.entry(upper).or_default().push(span);
-            if state.delayed_expansion == DelayedExpansionMode::Disabled {
-                state.diags.push(Diagnostic {
-                    rule_id: RuleId::new("CMD2002"),
-                    severity: Severity::Warning,
-                    message: format!(
-                        "Delayed expansion `!{var_name}!` used, but `SETLOCAL EnableDelayedExpansion` has not been enabled in this script."
-                    ),
-                    primary_span: span,
-                    help: Some(
-                        "Add `SETLOCAL EnableDelayedExpansion` before using `!VAR!`.".to_owned(),
-                    ),
-                    fix: None,
-                });
+            let valid_delayed = !var_name.is_empty()
+                && !var_name.starts_with(['=', '/', ' ', '\t'])
+                && !var_name.contains([' ', '\t']);
+            if valid_delayed {
+                let upper = var_name.to_ascii_uppercase();
+                state
+                    .referenced_vars
+                    .entry(upper.clone())
+                    .or_default()
+                    .push(span);
+                if state.in_pipeline {
+                    state.diags.push(Diagnostic {
+                        rule_id: RuleId::new("CMD2019"),
+                        severity: Severity::Error,
+                        message: format!(
+                            "Delayed variable `!{var_name}!` inside a `|` pipeline will not expand because `cmd.exe` spawns pipe child subshells with `/V:OFF`."
+                        ),
+                        primary_span: span,
+                        help: Some(
+                            "Stage pipeline output through a temporary file or `FOR /F` instead of using `!VAR!` inside `cmd1 | cmd2`."
+                                .to_owned(),
+                        ),
+                        fix: None,
+                    });
+                }
+                if let Some(popped) = state.endlocal_chain
+                    && (popped == PoppedDelayedState::DisabledByEndlocal
+                        || state.last_popped_local_vars.contains(&upper))
+                {
+                    state.diags.push(Diagnostic {
+                        rule_id: RuleId::new("CMD2020"),
+                        severity: Severity::Error,
+                        message: format!(
+                            "`!{var_name}!` after `ENDLOCAL &` executes after `ENDLOCAL` has already popped local variables and `EnableDelayedExpansion`."
+                        ),
+                        primary_span: span,
+                        help: Some(format!(
+                            r#"Tunnel variables across `ENDLOCAL` at top level using immediate `%` expansion: `ENDLOCAL & SET "OUT=%{var_name}%"`."#
+                        )),
+                        fix: None,
+                    });
+                } else if state.delayed_expansion == DelayedExpansionMode::Disabled {
+                    state.diags.push(Diagnostic {
+                        rule_id: RuleId::new("CMD2002"),
+                        severity: Severity::Warning,
+                        message: format!(
+                            "Delayed expansion `!{var_name}!` used, but `SETLOCAL EnableDelayedExpansion` has not been enabled in this script."
+                        ),
+                        primary_span: span,
+                        help: Some(
+                            "Add `SETLOCAL EnableDelayedExpansion` before using `!VAR!`.".to_owned(),
+                        ),
+                        fix: None,
+                    });
+                }
+                if inner.contains(':') {
+                    check_colon_modifier_on_var(&upper, &inner, span, state);
+                }
             }
             j = close_idx.saturating_add(1);
         } else {
@@ -1523,6 +2068,46 @@ fn sanitize_vars_for_arith_check(expr: &str) -> String {
         i = i.saturating_add(1);
     }
     out
+}
+
+/// Emits `CMD2021` if a colon substitution/substring expansion (`VAR:a=b` or `VAR:~0,2`) targets
+/// a variable that is unset or possibly cleared (`SET "VAR="`) without an enclosing `IF DEFINED` guard.
+///
+/// # Arguments
+/// * `var_upper` - Uppercase variable name before `:`.
+/// * `inner` - Full variable-plus-modifier payload (`VAR:old=new` or `VAR:~start,len`).
+/// * `span` - Source [`Span`] of the expansion token.
+/// * `state` - Mutable [`AnalyzerState`].
+fn check_colon_modifier_on_var(
+    var_upper: &str,
+    inner: &str,
+    span: Span,
+    state: &mut AnalyzerState<'_>,
+) {
+    if WELL_KNOWN_ENV_VARS.contains(&var_upper)
+        || state.external_vars.contains(var_upper)
+        || state.guarded_defined_vars.contains(var_upper)
+    {
+        return;
+    }
+    if !matches!(
+        state.var_definiteness.get(var_upper),
+        Some(VarDefiniteness::DefinitelyNonEmpty)
+    ) {
+        let after_colon = inner.split_once(':').map_or("", |(_, tail)| tail);
+        state.diags.push(Diagnostic {
+            rule_id: RuleId::new("CMD2021"),
+            severity: Severity::Warning,
+            message: format!(
+                "Colon modifier on `{var_upper}` expands to literal `{after_colon}` instead of empty string when `{var_upper}` is undefined or empty."
+            ),
+            primary_span: span,
+            help: Some(format!(
+                "Guard `{inner}` with `IF DEFINED {var_upper}` before applying `:{after_colon}`."
+            )),
+            fix: None,
+        });
+    }
 }
 
 /// Checks if a statement is `@echo off`.
