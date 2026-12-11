@@ -3,7 +3,7 @@
 `win-cmd-rs` is a `#![no_std]` + `alloc` core Rust architecture (`#![forbid(unsafe_code)]` across the entire core library, sole runtime dependency `derive_more`) providing two tightly integrated engines over a shared, lossless parsing and virtual-filesystem foundation across Windows, Linux, macOS, and 32-bit Protected-Mode MS-DOS (`DJGPP` + `CWSDPMI`):
 
 1. **`wincmd` (`WINCMD.EXE`)** — A bug-for-bug, quirk-for-quirk cross-platform Windows Command Prompt (`cmd.exe`) and MS-DOS (`COMMAND.COM`) interpreter.
-2. **`wincheck` (`WINCHECK.EXE`)** — A `ShellCheck`-style 84-rule static analysis (`CMD0001`–`CMD5010`) and lossless CST auto-fixing engine for `.bat`, `.cmd`, MS-DOS `COMMAND.COM`, and interactive `cmd.exe` inputs.
+2. **`wincheck` (`WINCHECK.EXE`)** — A `ShellCheck`-style 102-rule static analysis (`CMD0001`–`CMD5010`) and lossless CST auto-fixing engine for `.bat`, `.cmd`, MS-DOS `COMMAND.COM`, and interactive `cmd.exe` inputs.
 
 ---
 
@@ -38,7 +38,7 @@ flowchart TB
     subgraph Engines["Execution & Static Analysis Engines (#![no_std] + alloc)"]
         RT["src/runtime/<br/>Interpreter, DosProcessSpawner, EnvStack, Arithmetic, Registry"]
         BI["src/builtins/<br/>Core Built-Ins, MS-DOS Commands (TRUENAME/CTTY/LH/MEM) & Shims"]
-        LINT["src/linter/<br/>84 Lint Rules (CMD0001-CMD5010), Directives, Formatters & CstRewriter"]
+        LINT["src/linter/<br/>102 Lint Rules (CMD0001-CMD5010), Directives, Formatters & CstRewriter"]
     end
 
     subgraph Frontend["Unified Parsing, Expansion, VFS & DOS Abstraction (#![no_std] + alloc)"]
@@ -492,7 +492,7 @@ Win32 wildcard rules (`FsRtlIsNameInExpression`) differ sharply from POSIX globs
 
 ## 9. `wincheck` Static Analyzer & Composable `CstRewriter` (`src/linter/`)
 
-`wincheck` combines file-level encoding/directive inspection, CST syntax-recovery diagnostics, AST semantic passes (including the `CMD5001`–`CMD5010` MS-DOS `COMMAND.COM` portability analyzer), and a 5-stage composable CST tree rewriter (`CstRewriter`). Crucially, **both `wincheck --diff` and `wincheck --fix` invoke the exact same `CstRewriter` pipeline**, guaranteeing 100% agreement between previewed diffs and rewritten scripts.
+`wincheck` combines file-level encoding/directive inspection, CST syntax-recovery diagnostics, AST semantic passes (including the `CMD5001`–`CMD5010` MS-DOS `COMMAND.COM` portability analyzer), and a 6-stage composable CST tree rewriter (`CstRewriter`). Crucially, **both `wincheck --diff` and `wincheck --fix` invoke the exact same `CstRewriter` pipeline**, guaranteeing 100% agreement between previewed diffs and rewritten scripts.
 
 ```mermaid
 flowchart TD
@@ -500,7 +500,7 @@ flowchart TD
     SRC --> CST["cst_parser::parse_script_cst<br/>(RecoveryMode::Recovering)"]
     CST --> PEG_DIAG["Convert PegDiagnostics<br/>(CMD1002, CMD1003, CMD1006, CMD1013, CMD1014, CMD1016, CMD2014)"]
     CST --> LOWER["lower_cst_to_ast_with_mode<br/>(PopulateSubwordParts)"]
-    LOWER --> AST_PASS["passes/mod.rs, call_graph.rs &amp; dos_compat.rs<br/>84-Rule Semantic Visitors (CMD0001-CMD5010):<br/>• Block %VAR%, SHIFT, ENDLOCAL &amp; !VAR! rules (CMD2xxx)<br/>• Labels, VFS CALL graph, ROBOCOPY, pipes (CMD3xxx)<br/>• Quoting, FOR /F, START /B &amp; RD /S /Q guards (CMD1xxx, CMD4xxx)<br/>• MS-DOS COMMAND.COM portability (CMD5001-CMD5010)"]
+    LOWER --> AST_PASS["passes/mod.rs, batch_hazards.rs, tool_hazards.rs, call_graph.rs &amp; dos_compat.rs<br/>102-Rule Semantic Visitors (CMD0001-CMD5010):<br/>• Block %VAR%, %7ZIP%, %VAR!, SHIFT, ENDLOCAL &amp; !VAR! rules (CMD2xxx)<br/>• Labels, VFS CALL graph, SETLOCAL exports, ROBOCOPY, pipes (CMD3xxx)<br/>• Quoting, FOR /F, FINDSTR, awk -v, START /B &amp; RD /S /Q guards (CMD1xxx, CMD4xxx)<br/>• MS-DOS COMMAND.COM portability (CMD5001-CMD5010)"]
 
     DIR --> MERGE["Filter by SuppressionTable, Dialect, Severity &amp; Include/Exclude<br/>Sort deterministically by Span &amp; RuleId"]
     PEG_DIAG --> MERGE
@@ -513,7 +513,8 @@ flowchart TD
         P_STRUCT --> P_DIAL["Pass 3: ExecutionModePercentPass<br/>Batch (%%I, 100%%) &lt;-&gt; REPL (%I, 100%)"]
         P_DIAL --> P_QUOTE["Pass 4: QuoteUnquotedVariablesPass<br/>Quote paths/IF/redirs &amp; #quot;%1#quot; -> #quot;%~1#quot;"]
         P_QUOTE --> P_DOS["Pass 5: MsDosPortabilityPass (MsDos622)<br/>Split &amp; chains onto lines + append explicit :EOF"]
-        P_DOS --> OUT_TXT["Recompute Spans &amp; Emit Lossless Source<br/>(Myers/LCS Unified Diff or VFS --in-place)"]
+        P_DOS --> P_HAZ["Pass 6: BatchHazardRepairPass<br/>Repair %7VAR%, %VAR!, FOR /F delims, FINDSTR /C:, awk -v, MKDIR, --flag=val"]
+        P_HAZ --> OUT_TXT["Recompute Spans &amp; Emit Lossless Source<br/>(Myers/LCS Unified Diff or VFS --in-place)"]
     end
 
     CST -. "When --diff or --fix" .-> R0

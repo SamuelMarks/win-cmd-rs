@@ -1,19 +1,19 @@
 //! AST & CST static analysis passes and CST tree-rewriter pass modules.
 //!
-//! Contains the static analysis visitor (`analyze_parsed_script_with_externals`) covering `CMD1001`–`CMD4016`
-//! with zero `std::convert::identity` branch-masking tricks, plus the modular static-analysis
-//! extension passes (`call_graph`, `commands_ext`, `expansion_ext`, `syntax_ext`) and the five CST
-//! rewrite pass implementations (`delayed_exp`, `dialect`, `dos_compat`, `quoting`, `structural`).
+//! Contains the static analysis visitors covering `CMD1001`–`CMD5010` plus modular CST rewrite passes.
 
+pub mod batch_hazards;
 pub mod call_graph;
 pub mod commands_ext;
 pub mod delayed_exp;
 pub mod dialect;
 pub mod dos_compat;
 pub mod expansion_ext;
+pub mod hazard_repairs;
 pub mod quoting;
 pub mod structural;
 pub mod syntax_ext;
+pub mod tool_hazards;
 
 use alloc::borrow::ToOwned;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -72,6 +72,8 @@ pub struct AnalyzerState<'a> {
     pub setlocal_stack: Vec<SetlocalFrame>,
     /// Active `ENDLOCAL & ...` chain state (`Some` while evaluating commands chained after `ENDLOCAL`).
     pub endlocal_chain: Option<PoppedDelayedState>,
+    /// Enclosing `block_depth` at the point `ENDLOCAL` executed (`> 0` when `ENDLOCAL` ran inside `(...)`).
+    pub endlocal_block_depth: usize,
     /// Variables modified in the most recently popped `SETLOCAL` frame.
     pub last_popped_local_vars: BTreeSet<String>,
     /// Whether `SHIFT` has executed in the current parse-time block or `&` chain (`CMD2015`).
@@ -125,6 +127,7 @@ impl<'a> AnalyzerState<'a> {
             external_vars,
             setlocal_stack: Vec::new(),
             endlocal_chain: None,
+            endlocal_block_depth: 0,
             last_popped_local_vars: BTreeSet::new(),
             shift_state: ShiftScopeState::Clean,
             var_definiteness: BTreeMap::new(),
@@ -345,13 +348,17 @@ pub(super) fn check_statement_sequence(stmts: &[Statement], state: &mut Analyzer
                 if state.block_depth == 0 {
                     state.shift_state = ShiftScopeState::Clean;
                     state.endlocal_chain = None;
+                    state.endlocal_block_depth = 0;
                     state.last_popped_local_vars.clear();
+                    state.current_block_modified_vars.clear();
                 }
                 check_command_expr(expr, state);
                 if state.block_depth == 0 {
                     state.shift_state = ShiftScopeState::Clean;
                     state.endlocal_chain = None;
+                    state.endlocal_block_depth = 0;
                     state.last_popped_local_vars.clear();
+                    state.current_block_modified_vars.clear();
                 }
                 prev_terminated = is_unconditional_terminator(expr);
             }
@@ -1036,6 +1043,7 @@ fn handle_endlocal_command(simple: &SimpleCommand, state: &mut AnalyzerState<'_>
         PoppedDelayedState::UnchangedOrStillEnabled
     };
     state.endlocal_chain = Some(popped_state);
+    state.endlocal_block_depth = state.block_depth;
 }
 
 /// Emits `CMD2007` when standalone `"%1"`..`"%9"` arguments risk doubling caller quotes.
@@ -1876,7 +1884,10 @@ fn scan_text_for_var_reads(text: &str, span: Span, state: &mut AnalyzerState<'_>
                         .or_default()
                         .push(span);
 
-                    if state.block_depth > 0 && state.current_block_modified_vars.contains(&upper) {
+                    if state.block_depth > 0
+                        && state.current_block_modified_vars.contains(&upper)
+                        && !(state.endlocal_chain.is_some() && state.endlocal_block_depth == 0)
+                    {
                         if state.endlocal_chain.is_some() {
                             state.diags.push(Diagnostic {
                                 rule_id: RuleId::new("CMD2020"),

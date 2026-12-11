@@ -1003,8 +1003,42 @@ pub fn read_next_statement_unit(reader: &mut BatchFrameReader, raw_text: &str) -
     }
 }
 
+/// Finds the first unquoted, unescaped `(` in `chars[start..]` (honoring `"..."` quotes and `^` escapes).
+///
+/// # Arguments
+/// * `chars` - Spanned character slice starting with a `FOR` header.
+/// * `start` - Index immediately following the `FOR` keyword.
+///
+/// # Returns
+/// `Some(open_idx)` of the `FOR` set's opening `(`, or `None` if no unquoted `(` exists.
+#[must_use]
+fn find_first_unquoted_open_paren(chars: &[SpannedChar], start: usize) -> Option<usize> {
+    let mut quote = QuoteMode::Unquoted;
+    let mut i = start;
+    while let Some(sc) = chars.get(i) {
+        if matches!(sc.ch, CR_CHAR | LF_CHAR) {
+            quote = QuoteMode::Unquoted;
+        } else if sc.is_raw('"') {
+            quote = quote.toggle();
+        } else if quote == QuoteMode::Unquoted {
+            if sc.is_raw('^') {
+                i = i.saturating_add(2);
+                continue;
+            }
+            if sc.is_raw('(') {
+                return Some(i);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
 /// Checks if `chars` starts with a `FOR` header whose `IN (` set is unclosed on the current line
 /// and `remaining_text` does not contain `)` on the next physical line.
+///
+/// Returns `false` once the `IN (...)` set itself is balanced (e.g., multi-line `FOR ... IN (...) DO (`),
+/// allowing [`read_next_statement_unit`] to join physical lines across the `DO (...)` compound block.
 ///
 /// # Arguments
 /// * `chars` - Accumulated statement characters.
@@ -1019,6 +1053,12 @@ fn is_unclosed_for_set_without_closing_paren(chars: &[SpannedChar], remaining_te
         .take_while(|sc| matches!(sc.ch, ' ' | TAB_CHAR | '@'))
         .count();
     if !is_keyword_at(chars, cur, chars.len(), "FOR") {
+        return false;
+    }
+    let Some(first_open_idx) = find_first_unquoted_open_paren(chars, cur.saturating_add(3)) else {
+        return false;
+    };
+    if find_matching_close_paren_in_slice(chars, first_open_idx, chars.len()).is_some() {
         return false;
     }
     let next_line = remaining_text.lines().next().unwrap_or("");
@@ -1443,5 +1483,33 @@ mod tests {
             scan_next_block_line_boundary(&blk_at.chars, 2, blk_at.chars.len().saturating_sub(1)),
             (15, Some((15, 16)))
         );
+    }
+
+    /// Verifies multi-line `FOR ... IN (...) DO (` statement unit joining and unclosed `FOR` set recovery.
+    #[test]
+    fn test_multiline_for_do_compound_block_and_unclosed_set_edges() {
+        let multiline_for_do = format!(
+            "for /f \"delims=(\" %%L in ('echo hi') do ({CRLF}  set \"A=1\"{CRLF}  set \"B=2\"{CRLF}){CRLF}"
+        );
+        let mut for_rdr = BatchFrameReader::new(SourceId(0));
+        let for_unit = read_next_statement_unit(&mut for_rdr, &multiline_for_do);
+        assert_eq!(compute_lossless_paren_balance(&for_unit.chars), 0);
+
+        let no_paren_for =
+            LogicalLineBuffer::from_str_at(SourceId(0), ByteOffset(0), "for %%I ^(").chars;
+        assert!(!is_unclosed_for_set_without_closing_paren(
+            &no_paren_for,
+            ""
+        ));
+        let nl_quote_for = LogicalLineBuffer::from_str_at(
+            SourceId(0),
+            ByteOffset(0),
+            &format!("for /f \"unclosed{LF_CHAR}%%I in (a"),
+        )
+        .chars;
+        assert!(is_unclosed_for_set_without_closing_paren(
+            &nl_quote_for,
+            "echo next"
+        ));
     }
 }

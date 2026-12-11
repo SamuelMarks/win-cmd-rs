@@ -1,7 +1,7 @@
 //! Rule catalog, diagnostic types, and configuration for the `wincheck` linter.
 //!
 //! Defines [`RuleId`], [`Severity`], [`OutputFormat`], [`FixApplicability`], [`SuggestedFix`],
-//! [`Diagnostic`], [`RuleMetadata`], [`LinterConfig`], and the 84-rule catalog (`CMD0001`–`CMD5010`).
+//! [`Diagnostic`], [`RuleMetadata`], [`LinterConfig`], and the 102-rule catalog (`CMD0001`–`CMD5010`).
 
 use alloc::borrow::ToOwned;
 use alloc::collections::BTreeSet;
@@ -419,6 +419,13 @@ const RULE_CATALOG_ENTRIES: &[(&str, Severity, &str, &str, &str)] = &[
         r"Double `CR` (`0x0D 0x0D 0x0A`) or lone `CR` bytes skew `cmd.exe`'s raw byte-offset `GOTO` and `CALL :label` scanner. Normalize all line endings to clean `CRLF`.",
     ),
     (
+        "CMD1020",
+        Severity::Warning,
+        "literal-tab-in-path-or-set",
+        "Literal TAB (`0x09`) character embedded in `SET` value or path argument.",
+        r#"A literal `0x09` TAB character inside a `SET` assignment value or adjacent to a `\` or `%VAR%` path expansion silently corrupts filenames and `PATH` entries (outside `FOR /F "delims=..."` options). Replace accidental TAB characters with spaces or clean path separators."#,
+    ),
+    (
         "CMD2001",
         Severity::Error,
         "stale-percent-var-in-block",
@@ -594,6 +601,48 @@ const RULE_CATALOG_ENTRIES: &[(&str, Severity, &str, &str, &str)] = &[
         "`cmd.exe` treats unquoted `=` as a token delimiter identical to space, splitting `CALL script.cmd --mode=lint` into `%1`=`--mode` and `%2`=`lint`. Quote the argument as `\"--mode=lint\"`.",
     ),
     (
+        "CMD2026",
+        Severity::Error,
+        "leading-digit-env-var-percent",
+        "Environment variable starting with a digit (`%7ZIP_VERSION%`) expands `%0`–`%9` positional parameter first.",
+        "In `cmd.exe` Pass 1 expansion, `%7ZIP_VERSION%` greedily matches `%7` as positional argument 7 and leaves literal `ZIP_VERSION%`. Reference leading-digit environment variables via delayed expansion (`!7ZIP_VERSION!`) under `SETLOCAL EnableDelayedExpansion`.",
+    ),
+    (
+        "CMD2027",
+        Severity::Error,
+        "mismatched-var-delimiters",
+        "Mismatched `%VAR!` or `!VAR%` variable expansion delimiters never expand as intended.",
+        "Hybrid `%VAR!` and `!VAR%` tokens have mismatched opening and closing delimiters, leaving unexpanded literal `%` or `!` fragments at runtime. Use matching `%VAR%` or `!VAR!` delimiters.",
+    ),
+    (
+        "CMD2028",
+        Severity::Error,
+        "colon-slice-on-for-var",
+        "Colon substring or substitution modifier (`%%A:~0,1%` or `%%A:a=b%`) used directly on a `FOR` loop variable.",
+        r#"`cmd.exe` supports `:` substring and replacement modifiers only on named environment variables (`%VAR:~0,1%`, `!VAR:a=b!`), never on `%%A` `FOR` loop variables. Copy `SET "_TMP=%%A"` inside the loop and slice `!_TMP:~0,1!` with `EnableDelayedExpansion`."#,
+    ),
+    (
+        "CMD2029",
+        Severity::Warning,
+        "spurious-caret-inside-quotes",
+        "Caret escape (`^(`, `^)`, `^&`, `^|`, `^<`, `^>`) inside double quotes preserves a literal `^` character.",
+        r#"Inside double-quoted `"..."` strings, `cmd.exe` Pass 1 already treats `(`, `)`, `&`, `|`, `<`, and `>` as literal characters and does not consume `^`, causing literal `^` characters to appear in output or variable values. Remove the redundant `^` inside quotes."#,
+    ),
+    (
+        "CMD2030",
+        Severity::Warning,
+        "impossible-var-slice-comparison",
+        r#"`IF` compares a fixed-width `%VAR:~...%` substring slice against a longer literal (e.g. `"\\"`) or slices an empty variable."#,
+        r#"A 1-character slice such as `%VAR:~-1%` or `%VAR:~0,1%` can never equal a 2-character literal like `"\\"` (`\` is not an escape in `cmd.exe`), and stripping `%VAR:~0,-1%` inside `IF "%VAR:~-1%"==""` corrupts empty variables into literal `"~0,-1"`."#,
+    ),
+    (
+        "CMD2031",
+        Severity::Error,
+        "quoted-call-var-with-embedded-args",
+        r#"Variable holding a command plus flags is invoked inside a single quote pair (`CALL "%CMD_WITH_ARGS%"`)."#,
+        r#"Wrapping a variable assigned `script.cmd --flag` inside `CALL "%VAR%"` or `CALL "!VAR!"` forces `cmd.exe` to treat the spaces and flags as part of the executable filename (`The system cannot find the file specified.`). Quote only the executable path when assigning the variable and invoke `CALL %VAR%` or `CALL !VAR!`."#,
+    ),
+    (
         "CMD3001",
         Severity::Error,
         "missing-goto-label",
@@ -683,6 +732,34 @@ const RULE_CATALOG_ENTRIES: &[(&str, Severity, &str, &str, &str)] = &[
         "cross-file-call-cycle-label",
         "Unbounded `CALL` recursion cycle or missing `:label` in external `CALL \"other.cmd\" :label` target.",
         "Unguarded self or mutual `CALL` cycles overflow `cmd.exe`'s batch call stack (`exit 255`), and `CALL \"other.cmd\" :label` fails at runtime if `:label` is absent from `other.cmd`.",
+    ),
+    (
+        "CMD3014",
+        Severity::Warning,
+        "setlocal-swallows-exported-env",
+        "`SETLOCAL` without `ENDLOCAL` discards `PATH` or environment exports when the script returns.",
+        r#"When `SETLOCAL` is active and a script updates `PATH` (without running any subsequent external command) or acts as an `env.cmd` script without `ENDLOCAL`, `cmd.exe`'s implicit `ENDLOCAL` at `EXIT /B` or `EOF` silently discards every variable change. Tunnel exports via `ENDLOCAL & SET "PATH=%PATH%"`."#,
+    ),
+    (
+        "CMD3015",
+        Severity::Warning,
+        "for-f-swallows-command-errorlevel",
+        "Checking `ERRORLEVEL` after `FOR /F ... IN ('cmd')` misses failures when `'cmd'` produces no stdout.",
+        "`FOR /F` executes `'cmd'` in a child `cmd.exe /c` pipe; if `'cmd'` exits non-zero with empty stdout, the `DO` body executes zero times and `FOR /F` leaves the parent `ERRORLEVEL` at `0`. Redirect `'cmd'` to a temporary file and check `ERRORLEVEL` before parsing with `FOR /F`.",
+    ),
+    (
+        "CMD3016",
+        Severity::Info,
+        "unbounded-loop-arg-accumulation",
+        r#"`FOR` loop appends unbounded items into an argument variable (`SET "ACC=!ACC! ..."`), risking the 8,191-char limit."#,
+        "Accumulating arbitrary file lists or tokens into a single variable inside a `FOR` loop and expanding it onto a command line overflows `cmd.exe`'s 8,191-character `MAX_CMD_LINE_LEN` limit on larger inputs. Process items in batches, inside the loop, or via an `@response` file.",
+    ),
+    (
+        "CMD3017",
+        Severity::Warning,
+        "caller-context-var-clobber",
+        "Clobbering shared caller frame variables (`SCRIPT_DIR`, `THIS_FILE`, `LIBSCRIPT_ROOT_DIR`, or `STACK`) across `CALL`.",
+        "Assigning `SCRIPT_DIR` or `THIS_FILE` without `SETLOCAL`, unconditionally overwriting `LIBSCRIPT_ROOT_DIR` with a relative `..` path, or re-invoking self via `CALL` without clearing an active `STACK` recursion guard corrupts caller or child execution frames.",
     ),
     (
         "CMD4001",
@@ -795,6 +872,55 @@ const RULE_CATALOG_ENTRIES: &[(&str, Severity, &str, &str, &str)] = &[
         "unguarded-path-duplication",
         r#"Unguarded `SET "PATH=...;%PATH%"` duplicates `PATH` entries across repeated invocations."#,
         "Appending or prepending to `PATH` without checking whether the directory is already in `PATH` grows `PATH` on every call toward the 8,191-byte limit. Guard `PATH` updates with a membership check.",
+    ),
+    (
+        "CMD4017",
+        Severity::Warning,
+        "findstr-unanchored-space-or-var",
+        "`FINDSTR` pattern with spaces or variable expansion without `/C:` splits on spaces into disjunctive `OR` terms.",
+        r#"Without `/C:"..."`, `FINDSTR "foo bar"` and `FINDSTR "!VAR!"` split the search string on spaces and match lines containing ANY space-separated word (`foo` OR `bar`). Pass `/C:"..."` for literal multi-word or variable search strings."#,
+    ),
+    (
+        "CMD4018",
+        Severity::Error,
+        "for-f-backslash-escape-in-options",
+        r"C-style `\t`, `\n`, `\r`, or `\0` inside `FOR /F` `delims=` or `eol=` is treated as literal `\` and letter delimiters.",
+        r#"`cmd.exe` does not interpret backslash escapes in `FOR /F` option strings: `"delims= \t"` splits input on every literal backslash `\` and every lowercase letter `t`! Omit `delims=` to use `FOR /F`'s default space+TAB delimiters, or embed an actual delimiter character."#,
+    ),
+    (
+        "CMD4019",
+        Severity::Warning,
+        "awk-gawk-backslash-var-escape",
+        r"`awk`/`gawk` `-v` assignment uses a reserved `gawk` built-in name (`exp`, `log`, ...) or unnormalized Windows `\` path.",
+        r"`gawk` aborts with a fatal error when `-v` assigns a built-in function name such as `exp` or `log`, and `awk -v` interprets `\t`, `\n`, `\r` C escapes inside Windows paths (and crashes on trailing `\`). Rename reserved `-v` variables and normalize paths via `!VAR:\=/!` or `ENVIRON`.",
+    ),
+    (
+        "CMD4020",
+        Severity::Info,
+        "unchecked-atomic-move-sharing-race",
+        "Unchecked `MOVE` of a freshly written `.tmp` staging file can fail transiently under Windows file-scanner locks.",
+        "Antivirus and indexing hooks on Windows briefly hold handles on newly closed `.tmp` files, causing an immediate `MOVE /Y` to fail with `Access is denied.` (`ERROR_SHARING_VIOLATION`). Check `MOVE` failure (`||`) or wrap atomic staging moves in a short retry loop.",
+    ),
+    (
+        "CMD4021",
+        Severity::Info,
+        "same-second-random-temp-collision",
+        "Concurrent `START /B` script constructs temporary paths with single `%RANDOM%` (1-second `srand` seed collision).",
+        "Each new `cmd.exe` process seeds `%RANDOM%` from `_time32(NULL)` with 1-second granularity, so background workers spawned via `START /B` within the same second generate identical `%RANDOM%` values. Combine `%RANDOM%_%RANDOM%` with `%TIME%` fractional centiseconds or a worker ID.",
+    ),
+    (
+        "CMD4022",
+        Severity::Warning,
+        "unguarded-temp-var-expansion",
+        r"Path starting with `%TEMP%\` or `%TMP%\` without verifying `TEMP`/`TMP` resolves to drive root `\...` when unset.",
+        r#"Minimal Win32 service, container, and SSH environments often omit `TEMP` and `TMP`, turning `"%TEMP%\work.tmp"` into `"\work.tmp"` at the drive root (`C:\work.tmp`). Guard or default `IF NOT DEFINED TEMP SET "TEMP=..."` before constructing temp paths."#,
+    ),
+    (
+        "CMD4023",
+        Severity::Info,
+        "win32-crlf-stdout-in-posix-bridge",
+        r"POSIX `sh -c` bridge captures `$(jq ...)` output from native Win32 `.exe` without stripping trailing `\r` (`CRLF`).",
+        r"Native Win32 tools such as `jq.exe` emit `CRLF` (`\r\n`) on stdout, whereas POSIX shells (`sh.exe`, `dash.exe`, `bash.exe`) strip only `\n` in `$(...)` command substitutions, leaving trailing `0x0D` (`\r`) bytes in shell variables. Pipe through `tr -d '\r'`.",
     ),
     (
         "CMD5001",

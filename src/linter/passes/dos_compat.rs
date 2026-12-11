@@ -53,7 +53,7 @@ pub fn analyze_msdos_portability(
         diags.retain(|d| {
             !matches!(
                 d.rule_id.as_str(),
-                "CMD4001" | "CMD4002" | "CMD4005" | "CMD4015"
+                "CMD3017" | "CMD4001" | "CMD4002" | "CMD4005" | "CMD4015"
             )
         });
     }

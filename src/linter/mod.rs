@@ -157,6 +157,19 @@ pub fn lint_decoded_script_with_vfs(
     );
     passes::syntax_ext::check_cst_backslash_quote_inversion(&cst.root, &mut raw_diags);
     passes::expansion_ext::check_cst_unquoted_equals_arg_split(&cst.root, &mut raw_diags);
+    passes::batch_hazards::analyze_batch_hazards(
+        &sf.name,
+        &sf.decoded_text,
+        &cst.root,
+        &parsed,
+        &mut raw_diags,
+    );
+    passes::tool_hazards::analyze_tool_hazards(
+        &parsed,
+        &sf.decoded_text,
+        &external_vars,
+        &mut raw_diags,
+    );
     passes::call_graph::analyze_call_graph_and_external_labels(
         &passes::call_graph::CallGraphContext {
             caller_file: &sf.name,
@@ -960,7 +973,7 @@ mod tests {
     /// Verifies all 10 MS-DOS `COMMAND.COM` portability lint rules (`CMD5001`–`CMD5010`) and `--explain`.
     #[test]
     fn test_msdos_portability_rules_cmd5001_through_cmd5010() {
-        assert_eq!(all_rule_metadata().len(), 84);
+        assert_eq!(all_rule_metadata().len(), 102);
         for code in [
             "CMD5001", "CMD5002", "CMD5003", "CMD5004", "CMD5005", "CMD5006", "CMD5007", "CMD5008",
             "CMD5009", "CMD5010",
@@ -1523,5 +1536,299 @@ mod tests {
         )
         .unwrap_or((SourceId(0), Vec::new()));
         assert!(!dos_diags.iter().any(|d| d.rule_id.as_str() == "CMD4015"));
+    }
+
+    /// Verifies multi-line `FOR ... DO (` statement unit lexing (zero false `CMD1002`), top-level
+    /// `ENDLOCAL & (...)` tunneling (zero false `CMD2001`/`CMD2020`), and all 18 rules
+    /// `CMD1020`, `CMD2026`–`CMD2031`, `CMD3014`–`CMD3017`, and `CMD4017`–`CMD4023`.
+    #[test]
+    fn test_extended_batch_and_tool_hazard_rules_cmd1020_to_cmd4023() {
+        let mut sm = SourceMap::new();
+        let cfg = LinterConfig::default();
+        for code in [
+            "CMD1020", "CMD2026", "CMD2027", "CMD2028", "CMD2029", "CMD2030", "CMD2031", "CMD3014",
+            "CMD3015", "CMD3016", "CMD3017", "CMD4017", "CMD4018", "CMD4019", "CMD4020", "CMD4021",
+            "CMD4022", "CMD4023",
+        ] {
+            assert!(explain_rule(code).is_ok(), "Missing explain for {code}");
+        }
+
+        let clean_precision = [
+            "@echo off",
+            "setlocal EnableDelayedExpansion",
+            r#"set "UNUSED_CLEAN=1""#,
+            r#"if "%GUNICORN_BIND%"=="" set "GUNICORN_BIND=0.0.0.0:8000""#,
+            "for /f \"delims=	\" %%L in ('ver') do (",
+            r#"  set "GUNICORN_WORKERS=4""#,
+            "  echo %%L",
+            ")",
+            "endlocal & (",
+            r#"  set "GUNICORN_BIND=%GUNICORN_BIND%""#,
+            r#"  set "EXTRA_BIND=%GUNICORN_BIND%""#,
+            r#"  set "GUNICORN_WORKERS=%GUNICORN_WORKERS%""#,
+            ")",
+            "",
+        ]
+        .join(CRLF);
+        let (_, clean_diags) =
+            lint_script("clean_env.cmd", clean_precision.as_bytes(), &cfg, &mut sm)
+                .unwrap_or_default();
+        for forbidden in ["CMD1002", "CMD1020", "CMD2001", "CMD2020"] {
+            assert!(
+                !clean_diags.iter().any(|d| d.rule_id.as_str() == forbidden),
+                "Unexpected {forbidden} on valid multi-line FOR/ENDLOCAL script: {clean_diags:?}"
+            );
+        }
+
+        let no_setlocal_clobber = [
+            "@echo off",
+            r#"set "SCRIPT_DIR=%~dp0""#,
+            r#"set "LIBSCRIPT_ROOT_DIR=%SCRIPT_DIR%\..""#,
+            "echo %SCRIPT_DIR% %LIBSCRIPT_ROOT_DIR%",
+            "",
+        ]
+        .join(CRLF);
+        let (_, clobber_diags) =
+            lint_script("clobber.cmd", no_setlocal_clobber.as_bytes(), &cfg, &mut sm)
+                .unwrap_or_default();
+        assert!(
+            clobber_diags
+                .iter()
+                .filter(|d| d.rule_id.as_str() == "CMD3017")
+                .count()
+                >= 2
+        );
+
+        let env_swallow = [
+            "@echo off",
+            "setlocal",
+            r#"set "PATH=%~dp0bin;%PATH%""#,
+            "exit /b 0",
+            "",
+        ]
+        .join(CRLF);
+        let (_, swallow_diags) =
+            lint_script("env.cmd", env_swallow.as_bytes(), &cfg, &mut sm).unwrap_or_default();
+        assert!(
+            swallow_diags
+                .iter()
+                .any(|d| d.rule_id.as_str() == "CMD3014")
+        );
+    }
+
+    /// Verifies `CMD1020`, `CMD2026`–`CMD2031`, `CMD3015`–`CMD3017`, and `CMD4017`–`CMD4023`
+    /// diagnostic triggers and `apply_suggested_fixes`.
+    #[test]
+    fn test_extended_hazard_diagnostics_and_suggested_fixes() {
+        let mut sm = SourceMap::new();
+        let cfg = LinterConfig::default();
+
+        let script = [
+            "@echo off",
+            "echo %7ZIP_NO_DELAY% %EARLY_MIS! !EARLY_BANG%",
+            "setlocal EnableDelayedExpansion",
+            "set \"TAB_VAL=abc\t\"",
+            "echo \"%~dp0\tbad\" %1 %* %~dp1 %~$PATH:1 %%A ^% ^!",
+            "echo %7ZIP_VERSION% %7ZIP_MIS! !HYBRID_VAR% !OK_VAR! !PREFIX%OK_VAR% %",
+            "setlocal DisableDelayedExpansion",
+            "setlocal EnableDelayedExpansion",
+            "for %%D in (C) do echo %%D:\\ok %%D:plain %%D:~0,1% %%D:a=b",
+            r#"echo "hello ^(world^) ^^!ok""#,
+            r#"awk "/^(foo)/ { print }" data.txt"#,
+            r#"if "%TAB_VAL:~-1%"=="\\" echo bad_bs"#,
+            r#"if "\\"=="" echo lit"#,
+            r#"if "%TAB_VAL:~0,1%"=="ab" echo bad_len"#,
+            r#"if "%TAB_VAL:~-1%"=="" (set "TAB_VAL=%TAB_VAL:~0,-1%")"#,
+            r#"set "WORKER=!THIS_FILE! --worker""#,
+            r#"call "!WORKER!""#,
+            r#""!WORKER!""#,
+            r#"set "WORKER=plain_value""#,
+            r#"set "STACK=:!THIS_FILE!:""#,
+            r#"call "%~f0" --again"#,
+            r#"set "STACK=""#,
+            "for /f %%A in ('cmd_that_fails') do set \"OUT=%%A\"",
+            "if errorlevel 1 echo missed_failure",
+            "for %%F in (*.txt) do (",
+            r#"  set "CLEARED=""#,
+            r#"  set "CLEARED=!CLEARED! %%F""#,
+            r#"  set "ACC=!ACC! %%F""#,
+            ")",
+            "tool.exe !ACC! !CLEARED!",
+            r#"findstr /I "!TAB_VAL!" data.txt"#,
+            r#"findstr /R "foo bar" data.txt"#,
+            r#"findstr /C:"foo bar" data.txt"#,
+            r#"for /f "tokens=1,2 delims= \t" %%A in ("a b") do echo %%A"#,
+            r#"for /f "delims=\t" %%A in ("a b") do echo %%A"#,
+            r#"for /f "eol=\n tokens=1" %%A in ("a b") do echo %%A"#,
+            r#"gawk.exe -v exp=1 -v root="!SCRIPT_DIR!" -vapp="%~dp0" "{ print }" data.txt"#,
+            r#"echo staged > "%TEMP%\out.tmp""#,
+            r#"move /y "%TEMP%\out.tmp" "%TEMP%\out.json""#,
+            r#"move /y "a.tmp" "a.json" || exit /b 1"#,
+            r#"for /L %%R in (1,1,3) do move /y "b.tmp" "b.json""#,
+            "if not defined TEMP (exit /b 1)",
+            r#"echo ok_after_guard > "%TEMP%\safe.tmp""#,
+            r#"move /y "%TEMP%\safe.tmp" "%TEMP%\safe.json""#,
+            "if errorlevel 1 echo checked_move",
+            r#"if defined TMP (echo ok > "%TMP%\in_then.txt") else (echo no)"#,
+            r#"if not "%TMP%"=="" (echo ok2) else (echo fb)"#,
+            r#"set "TMP=C:\Temp""#,
+            r#"set "TMP=""#,
+            r#"echo after_clear > "%TMP%\after_clear.txt""#,
+            "start /B cmd /c echo bg <NUL",
+            r#"echo r > "C:\work_%RANDOM%.tmp""#,
+            r#"echo r2 > "C:\work_%RANDOM%_%TIME:~-2%.tmp""#,
+            r#"sh.exe -c "ver=$(jq -r .v pkg.json); echo $ver""#,
+            r#"sh.exe -c "ver=$(jq -r .v pkg.json | tr -d '\r'); echo $ver""#,
+            "endlocal",
+            "",
+        ]
+        .join(CRLF);
+
+        let (_, diags) =
+            lint_script("hazards.cmd", script.as_bytes(), &cfg, &mut sm).unwrap_or_default();
+        let triggered: BTreeSet<&str> = diags.iter().map(|d| d.rule_id.as_str()).collect();
+        for expected in [
+            "CMD1020", "CMD2026", "CMD2027", "CMD2028", "CMD2029", "CMD2030", "CMD2031", "CMD3015",
+            "CMD3016", "CMD3017", "CMD4017", "CMD4018", "CMD4019", "CMD4020", "CMD4021", "CMD4022",
+            "CMD4023",
+        ] {
+            assert!(
+                triggered.contains(expected),
+                "Expected {expected} to trigger; got: {triggered:?}"
+            );
+        }
+
+        let (fixed, fix_count) = apply_suggested_fixes(&script, &diags);
+        assert!(fix_count >= 6);
+        assert!(fixed.contains("!7ZIP_VERSION!"));
+        assert!(fixed.contains(r#"=="\""#));
+        assert!(fixed.contains(r#"/C:"!TAB_VAL!""#));
+    }
+
+    /// Exercises remaining CST/AST branch edges across `batch_hazards` and `tool_hazards`.
+    #[test]
+    fn test_batch_and_tool_hazards_all_branch_edges() {
+        let mut sm = SourceMap::new();
+        let cfg = LinterConfig::default();
+
+        let empty_cmd = crate::parser::cst::CstNode::new(
+            crate::parser::cst::SyntaxKind::SimpleCommand,
+            Span::dummy(),
+            Vec::new(),
+        );
+        let dummy_parsed = lower_cst_to_ast(&parse_script_cst(SourceId(0), "", cfg.exec_context));
+        let mut raw_d = Vec::new();
+        passes::batch_hazards::analyze_batch_hazards(
+            "x.cmd",
+            "",
+            &empty_cmd,
+            &dummy_parsed,
+            &mut raw_d,
+        );
+
+        for env_name in [
+            "env.bat",
+            "sub_env.cmd",
+            "sub_env.bat",
+            "sub-env.cmd",
+            "sub-env.bat",
+        ] {
+            let (_, ed) = lint_script(
+                env_name,
+                b"@echo off\r\nsetlocal\r\nPATH C:\\bin\r\n",
+                &cfg,
+                &mut sm,
+            )
+            .unwrap_or_default();
+            assert!(ed.iter().any(|d| d.rule_id.as_str() == "CMD3014"));
+        }
+
+        let mut mem_vfs = crate::vfs::InMemoryVfs::new();
+        assert!(
+            mem_vfs
+                .write_bytes("C:\\tdefs.cmd", b"@echo off\r\nset \"TEMP=C:\\T\"\r\n")
+                .is_ok()
+        );
+        let (_, vfs_d) = lint_script_with_vfs(
+            "C:\\app.cmd",
+            b"@echo off\r\nREM wincheck source-path=tdefs.cmd\r\nset \"UNUSED_VFS=1\"\r\necho x > \"%TEMP%\\ok.txt\"\r\n",
+            &cfg,
+            &mut sm,
+            Some(&mem_vfs),
+        )
+        .unwrap_or_default();
+        assert!(!vfs_d.iter().any(|d| d.rule_id.as_str() == "CMD4022"));
+    }
+
+    /// Exercises negative and boundary input branches across `batch_hazards` and `tool_hazards`.
+    #[test]
+    fn test_batch_and_tool_hazards_negative_and_boundary_inputs() {
+        let mut sm = SourceMap::new();
+        let cfg = LinterConfig::default();
+
+        let edges = [
+            "@echo off",
+            "REM DEFINED LIBSCRIPT_ROOT_DIR",
+            "PATH C:\\pre",
+            "setlocal OTHER",
+            "PATH",
+            "echo \"plain\ttab\" \"/^(ok\" \"[^(ok\" \"end^\" %~dp %~$UNCLOSED %_U_OK% %_U_H! !_U_H% !7D_H% %EM:% !EM:! !P%% !P%~1 !P%1 !P%_U_OK% !P%$",
+            "echo %7A_UNC",
+            "echo %UM:abc",
+            r#"for %%D in (C) do echo "%%D:~0,1%" %%D:"#,
+            r#"if "ab"=="%PATH:~-1%" echo rhs_slice"#,
+            r#"if "%PATH:~-1%"=="%PATH%" echo both_vars"#,
+            r"if %PATH:~-1%==\\ echo unq_bs",
+            r#"if not "%PATH:~-1%"=="" echo neg_empty"#,
+            r#"if "%PATH:~0,2%"=="ab" echo fits"#,
+            r#"if "%PATH:~0,2%"=="abc" echo gt_len2"#,
+            r#"if "%A%B:~-1%"=="\\" echo mp"#,
+            r#"if "%:~-1%"=="\\" echo ev"#,
+            r#"if "%A$B:~-1%"=="\\" echo bc"#,
+            r#"if "%A:~0,bad%"=="\\" echo bl"#,
+            r#"if "%A:~2%"=="\\" echo po"#,
+            r#"if "%A:~-0%"=="\\" echo nz"#,
+            "set =bad",
+            r#"set "LIBSCRIPT_ROOT_DIR=%~dp0..""#,
+            r#"if 1==1 set "LIBSCRIPT_ROOT_DIR=%~dp0..""#,
+            r#"set "LIBSCRIPT_ROOT_DIR=C:\abs""#,
+            r#"set "STACK=%~f0""#,
+            "call",
+            r#"call "%PATH%""#,
+            r#""%PATH%""#,
+            r#"set "STACK=%0""#,
+            r#"set "STACK=plain""#,
+            r#""plain_prog""#,
+            r#"set "QW="C:\My App\run.exe"  --flag""#,
+            "for /f %%A in () do echo %%A",
+            "for /f %%A in ('ver') do echo %%A",
+            "if exist C:\\nope echo not_err",
+            "for /f %%A in ('ver') do echo %%A",
+            ":after_for",
+            "for %%F in (a) do (\r\n  set NO_EQ\r\n  set \"P_ACC=%P_ACC% %%F\"\r\n)",
+            "if not defined TMP (echo n) else (echo y > \"%TMP%\\e.txt\")",
+            "if not defined TEMP (\r\n  exit /b 1\r\n  rem after_exit\r\n)",
+            "if not defined TMP (if 1==1 exit /b 1)",
+            "if not defined TEMP (exit /b 1) else (echo has_else)",
+            "if 1==1 set \"TMP=C:\\Tmp\"",
+            "set \"R=%RANDOM%\"",
+            r#"for /f "delims=,\t" %%A in ("a") do echo %%A"#,
+            r#"for /f "eol=\t delims=" %%A in ("a") do echo %%A"#,
+            "findstr /I",
+            r#"gawk -v broken -v n=1 -v cnt="!R!" -v ok="%PATH:\=/%" -v d="!B$!" -v e="!!" -v u="!UNC" "{ print }""#,
+            "move /Y",
+            r#"move /Y "plain.txt" "dst.txt""#,
+            r#"move /Y "unstaged.tmp" "dst.txt""#,
+            "sh.exe --login -x -c",
+            r#"sh.exe -c "echo ok""#,
+            r#"sh.exe -c "v=`jq .v a.json`""#,
+            "endlocal",
+            "PATH C:\\post",
+            "",
+        ]
+        .join(CRLF);
+        let (_, edge_diags) =
+            lint_script("edges.cmd", edges.as_bytes(), &cfg, &mut sm).unwrap_or_default();
+        assert!(edge_diags.iter().any(|d| d.rule_id.as_str() == "CMD4023"));
     }
 }

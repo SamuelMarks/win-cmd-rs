@@ -62,7 +62,7 @@ impl CstRewriteRule for DelayedExpansionBlockPass {
             return root.clone();
         }
 
-        let mut rewritten = rewrite_delayed_expansion_node(root, ctx);
+        let mut rewritten = rewrite_delayed_expansion_node(root, ctx, 0);
         if ctx.needs_setlocal_enable_delayed_injection
             && !ctx.has_setlocal_enable_delayed
             && ctx.exec_context.is_batch_file()
@@ -90,20 +90,56 @@ pub fn script_contains_literal_exclamation(root: &CstNode) -> bool {
         .any(|tok| tok.kind == SyntaxKind::LiteralToken && tok.text.contains('!'))
 }
 
+/// Checks whether `node` is a top-level `ENDLOCAL & ...` [`SyntaxKind::BinaryCommandExpr`] tunneling chain.
+///
+/// # Arguments
+/// * `node` - Candidate CST node.
+///
+/// # Returns
+/// `true` if `node` is a `BinaryCommandExpr` starting with `ENDLOCAL`.
+#[must_use]
+fn is_top_level_endlocal_chain(node: &CstNode) -> bool {
+    node.kind == SyntaxKind::BinaryCommandExpr
+        && node
+            .child_nodes()
+            .next()
+            .filter(|n| n.kind == SyntaxKind::SimpleCommand)
+            .and_then(|cmd| cmd.child_nodes().find(|n| n.kind == SyntaxKind::WordNode))
+            .is_some_and(|w| {
+                w.to_source_string()
+                    .trim_matches('"')
+                    .eq_ignore_ascii_case("ENDLOCAL")
+            })
+}
+
 /// Recursively walks `node`, tracking variables modified inside `( ... )` / `FOR` / `IF` blocks
 /// and converting `%VAR%` reads of modified or dynamic pseudo-variables into `!VAR!`.
 ///
 /// # Arguments
 /// * `node` - Current [`CstNode`].
 /// * `ctx` - Mutable [`RewriteContext`].
+/// * `for_depth` - Nesting depth inside [`SyntaxKind::ForStatement`] loops.
 ///
 /// # Returns
 /// Rewritten [`CstNode`].
-fn rewrite_delayed_expansion_node(node: &CstNode, ctx: &mut RewriteContext) -> CstNode {
+fn rewrite_delayed_expansion_node(
+    node: &CstNode,
+    ctx: &mut RewriteContext,
+    for_depth: usize,
+) -> CstNode {
+    if ctx.block_depth == 0 && is_top_level_endlocal_chain(node) {
+        return node.clone();
+    }
+
     let is_block_scope = matches!(
         node.kind,
         SyntaxKind::CompoundBlock | SyntaxKind::ForStatement | SyntaxKind::IfStatement
     );
+    let next_for_depth = if node.kind == SyntaxKind::ForStatement {
+        for_depth.saturating_add(1)
+    } else {
+        for_depth
+    };
 
     let saved_vars = if is_block_scope && ctx.block_depth == 0 {
         Some(ctx.block_modified_vars.clone())
@@ -115,7 +151,7 @@ fn rewrite_delayed_expansion_node(node: &CstNode, ctx: &mut RewriteContext) -> C
         ctx.block_depth = ctx.block_depth.saturating_add(1);
     }
 
-    if node.kind == SyntaxKind::SimpleCommand {
+    if node.kind == SyntaxKind::SimpleCommand && next_for_depth > 0 {
         record_set_modified_vars_in_cst(node, ctx);
     }
 
@@ -152,9 +188,17 @@ fn rewrite_delayed_expansion_node(node: &CstNode, ctx: &mut RewriteContext) -> C
                 new_children.push(CstElement::Token(tok.clone()));
             }
             CstElement::Node(child) => {
-                new_children.push(CstElement::Node(rewrite_delayed_expansion_node(child, ctx)));
+                new_children.push(CstElement::Node(rewrite_delayed_expansion_node(
+                    child,
+                    ctx,
+                    next_for_depth,
+                )));
             }
         }
+    }
+
+    if node.kind == SyntaxKind::SimpleCommand && next_for_depth == 0 {
+        record_set_modified_vars_in_cst(node, ctx);
     }
 
     if is_block_scope {

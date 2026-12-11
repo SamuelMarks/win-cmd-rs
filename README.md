@@ -52,7 +52,7 @@ Windows and MS-DOS Batch (`.bat` / `.cmd`) scripts power countless build systems
 `win-cmd-rs` solves all of these problems in a `#![no_std]` + `alloc`, dependency-minimal Rust core (`derive_more` only):
 
 - **`wincmd` (`WINCMD.EXE`)**: An authentic, deterministic `cmd.exe` and MS-DOS `COMMAND.COM` interpreter that reproduces multi-pass `%`/`!` expansion, byte-offset script reading (including self-modifying batch scripts!), `SETLOCAL` environment stacks, per-drive working directories, FAT 8.3 & DOS 7 LFN filenames, Win32 `FsRtlIsNameInExpression` wildcard matching, live Windows Registry (`HKLM`/`HKCU`) integration, and 55+ built-in commands (`TRUENAME`, `CTTY`, `LH`, `MEM`, etc.) across Linux, macOS, Windows, and 32-bit Protected-Mode MS-DOS (`DJGPP` + `CWSDPMI`).
-- **`wincheck` (`WINCHECK.EXE`)**: A `ShellCheck`-style static analyzer and lossless CST tree-rewriting engine built specifically for `.bat`, `.cmd`, MS-DOS `COMMAND.COM`, and interactive `cmd.exe` inputs. It detects **84 distinct classes of batch bugs (`CMD0001`–`CMD5010`)**, including syntax misuses (`IF a = b`, missing `IN`/`DO` in `FOR`), `.bat` (`%%`) vs. REPL (`%`) mismatches, stale `%VAR%` reads inside `( ... )` blocks, `IF ERRORLEVEL 0` traps, `RD /S /Q "%UNSET_VAR%"` root deletions, cross-script `CALL` cycles, and 10 MS-DOS `COMMAND.COM` portability rules (`CMD5001`–`CMD5010` via `--dialect dos622`).
+- **`wincheck` (`WINCHECK.EXE`)**: A `ShellCheck`-style static analyzer and lossless CST tree-rewriting engine built specifically for `.bat`, `.cmd`, MS-DOS `COMMAND.COM`, and interactive `cmd.exe` inputs. It detects **102 distinct classes of batch bugs (`CMD0001`–`CMD5010`)**, including syntax misuses (`IF a = b`, missing `IN`/`DO` in `FOR`), `.bat` (`%%`) vs. REPL (`%`) mismatches, stale `%VAR%` reads inside `( ... )` blocks, leading-digit `%7ZIP%` and mismatched `%VAR!` delimiters, `FINDSTR`/`awk -v`/`FOR /F` escape footguns, `IF ERRORLEVEL 0` traps, `RD /S /Q "%UNSET_VAR%"` root deletions, cross-script `CALL` cycles, and 10 MS-DOS `COMMAND.COM` portability rules (`CMD5001`–`CMD5010` via `--dialect dos622`).
 - **`win_cmd_rs` (`#![no_std]` + `alloc` Library)**: A cleanly architected `#![forbid(unsafe_code)]` Rust library exposing the unified lexer (`parser::lexer`), multi-pass expander, lossless CST parser (`parser::cst_parser`), CST-to-AST lowerer (`parser::lower`), composable CST tree-rewriter (`linter::rewriter`), Virtual File Systems (`InMemoryVfs`, `DosFatVfs`, and `std`-gated `HostOsVfs`), `DosKernelApi` + `SimulatedDosKernel`, runtime interpreter, and linter.
 
 > **Companion Documentation**
@@ -75,6 +75,7 @@ Windows and MS-DOS Batch (`.bat` / `.cmd`) scripts power countless build systems
     3. **Execution Mode Percent Dialect Pass**: Converts `FOR` loop variables and percent literals between `.bat` mode (`%%I`, `%%~dpI`, `100%%`) and interactive REPL mode (`%I`, `%~dpI`, `100%`).
     4. **Variable & Path Quoting Pass**: Automatically quotes unquoted variables and parameters in path commands, `IF EXIST`, `IF` comparisons, and redirection targets (`> "%LOG%"`), applying smart quote-stripping modifiers (`%1` -> `"%~1"`, `"%1"` -> `"%~1"`, `%%I` -> `"%%~I"`).
     5. **MS-DOS Portability Pass**: Under `--dialect dos622`, splits unconditional `&` command chains onto sequential physical lines (`CMD5004`) and rewrites `GOTO :EOF` to `GOTO EOF` with an explicit `:EOF` label appended at the end of the `.BAT` file (`CMD5006`).
+    6. **Batch Hazard Repair Pass**: Repairs literal TABs in `SET` (`CMD1020`), `FOR /R "!DIR!"` (`CMD2016`), unguarded `:modifier` expansions (`CMD2021`), external `"dir\"` trailing-backslash quote escapes (`CMD2022`), `%~dp0\` / stripped-dir joins (`CMD2023`), unquoted `--flag=value` splitting (`CMD2025`), leading-digit `%7VAR%` (`CMD2026`), hybrid `%VAR!` / `!VAR%` delimiters (`CMD2027`), `FOR` variable colon slices (`CMD2028`), spurious `^(` inside quotes (`CMD2029`), `"\\"` slice comparisons (`CMD2030`), `SETLOCAL` `PATH` tunneling (`CMD3014`), `FOR /F` `delims= ` ordering and `\t` escapes (`CMD4011`, `CMD4018`), built-in `/` paths (`CMD4013`), `START /B <NUL` (`CMD4014`), idempotent `MKDIR` / `MKLINK /J` (`CMD4015`), `FINDSTR /C:` (`CMD4017`), and `awk -v` slash normalization (`CMD4019`).
 - **Triple Virtual File System Backends (`InMemoryVfs`, `HostOsVfs` & `DosFatVfs`)**:
   - `InMemoryVfs`: Deterministic, `#![no_std]` sandboxed multi-drive (`C:`, `D:`, ...) and UNC (`\\server\share`) filesystem with Windows file attributes, inode hardlinks & reparse-point symlinks/junctions, NT `PROGRA~1` 8.3 short names, reserved DOS devices (`NUL`, `CON`, `PRN`, `AUX`, `CLOCK$`, `COM1`–`COM9`, `LPT1`–`LPT9`), and simulated I/O fault injection.
   - `HostOsVfs`: Maps Windows drive letters onto host POSIX or Windows directories (mounting `/` on `Z:\` on Linux/macOS by default) with transparent case-insensitive path resolution and optional `--host-root` sandbox containment.
@@ -82,7 +83,7 @@ Windows and MS-DOS Batch (`.bat` / `.cmd`) scripts power countless build systems
 - **Native 32-Bit Protected-Mode MS-DOS Port (`crates/wincmd-dos/`)**:
   - Compiles directly from `#![no_std]` + `alloc` Rust (`-Z build-std=core,alloc,panic_abort`) against DJGPP `libc` (`i586-pc-msdosdjgpp`) and `CWSDPMI.EXE`, keeping the real-mode DOS stub under ~40 KiB so ~550+ KiB of conventional memory remains free to `EXEC` (`INT 21h AH=4Bh`) real-mode `.COM`/`.EXE` child programs with `%TEMP%` single-tasking pipeline spooling and BIOS `INT 16h` scan-code `DOSKEY` line editing.
 - **55+ Built-In Commands & Utility Shims**: Full implementations of `ECHO`, `SET` (`/A`, `/P`), `IF`, `FOR` (`/D`, `/R`, `/L`, `/F`), `CALL`, `GOTO`, `SETLOCAL`, `ENDLOCAL`, `SHIFT`, `EXIT`, `PAUSE`, `START`, `CD`/`CHDIR`, `PUSHD`, `POPD`, `DIR`, `COPY`, `MOVE`, `DEL`/`ERASE`, `REN`/`RENAME`, `RD`/`RMDIR`, `MD`/`MKDIR`, `MKLINK`, `TYPE`, `ASSOC`, `FTYPE`, `DOSKEY`, `PROMPT`, `PATH`, `COLOR`, `TITLE`, `CHCP`, `MODE`, `CLS`, `VER`, `VOL`, `DATE`, `TIME`, `VERIFY`, MS-DOS `TRUENAME`, `CTTY`, `LH`/`LOADHIGH`, `MEM`, plus cross-platform shims for `CMD`, `REG`, `WHERE`, `FIND`, `FINDSTR`, `CHOICE` (both NT and MS-DOS 6.x `/C[:]keys /S /T[:]c,nn` syntax), `TIMEOUT`, `ATTRIB`, `SORT`, `MORE`, `FC`, `COMP`, `TREE`, `XCOPY`, `ROBOCOPY`, `HOSTNAME`, and `WHOAMI`.
-- **84 Static Analysis Rules & Safe Auto-Fixer**: `wincheck` provides rich diagnostics in `tty`, `json`, `sarif` (v2.1.0), and `gcc` formats, built-in rule documentation (`--explain CMD2001`, `--explain CMD5001`), inline `REM wincheck disable=...` suppressions, unified diff generation (`--diff`), and full BOM/encoding-preserving CST script rewriting (`--fix`, `--in-place`, `--unsafe-fixes`, `--dialect <cmd|dos622|freedos>`, `--encoding <ENC>`, and `--mode <batch|repl>`).
+- **102 Static Analysis Rules & Safe Auto-Fixer**: `wincheck` provides rich diagnostics in `tty`, `json`, `sarif` (v2.1.0), and `gcc` formats, built-in rule documentation (`--explain CMD2001`, `--explain CMD5001`), inline `REM wincheck disable=...` suppressions, unified diff generation (`--diff`), and full BOM/encoding-preserving CST script rewriting (`--fix`, `--in-place`, `--unsafe-fixes`, `--dialect <cmd|dos622|freedos>`, `--encoding <ENC>`, and `--mode <batch|repl>`).
 - **Uncompromising Safety & Quality**: `#![forbid(unsafe_code)]` across the entire core `win-cmd-rs` crate, zero `.unwrap()` / `.expect()` / `panic!()` / `slice[i]` indexing across the workspace, 100% rustdoc coverage, and 100% function, line, and branch test coverage.
 
 ---
@@ -245,7 +246,7 @@ Usage: wincheck [OPTIONS] <FILES...|->
 | `-i, --include <RULES>` | Comma-separated list of rule IDs to explicitly include (e.g., `CMD2001,CMD5001`). |
 | `-e, --exclude <RULES>` | Comma-separated list of rule IDs to suppress (e.g., `CMD4006,CMD1009`). |
 | `--explain <CMDxxxx>` | Prints detailed Markdown documentation and bad/good code examples for a rule ID. |
-| `--list-rules` | Prints a formatted catalog table of all 84 rules (`CMD0001`–`CMD5010`) with severities and summaries. |
+| `--list-rules` | Prints a formatted catalog table of all 102 rules (`CMD0001`–`CMD5010`) with severities and summaries. |
 | `--diff` | Computes automatic fixes via `CstRewriter` and outputs a unified diff of the changes. |
 | `--fix, --stdout` | Rewrites a single script (or `-` stdin) via `CstRewriter` preserving BOM/encoding and outputs the fixed script to `stdout`. |
 | `--in-place` | Writes CST-rewritten script(s) back to disk in place preserving BOM/encoding (required when fixing multiple files). |
@@ -349,6 +350,7 @@ Supported directive clauses:
 | `CMD1017` | Warning | `escaped-pipe-or-redir-in-cmd` | Caret-escaped `^\|`, `^>`, or `^<` outside `FOR /F` passes literal metacharacters into `argv`. | Unescape `^` |
 | `CMD1018` | Error | `backslash-quote-inversion` | C-style backslash quote `\"` toggles `cmd.exe` quote mode and exposes raw metacharacters. | — |
 | `CMD1019` | Warning | `corrupted-cr-line-endings` | Double carriage return (`\r\r\n`) or standalone `CR` byte corrupts `cmd.exe` byte-offset label seeks. | Normalize `CRLF` |
+| `CMD1020` | Warning | `literal-tab-in-path-or-set` | Literal TAB (`0x09`) character embedded in `SET` value or path argument. | Strip trailing TAB |
 
 #### Variable Expansion, Delayed Expansion & Quoting Bugs (`CMD2xxx`)
 
@@ -369,16 +371,22 @@ Supported directive clauses:
 | `CMD2013` | Info | `unused-variable-assignment` | Variable is assigned via `SET` but never read in the script. | — |
 | `CMD2014` | Warning | `invalid-modifier-on-env-var` | Path modifier `%~dpVAR%` applied to a named environment variable instead of `%0`–`%9` or `%%I`. | — |
 | `CMD2015` | Error | `positional-arg-after-shift-in-block` | Reading `%1`–`%9` or `%*` after `SHIFT` in the same `( ... )` block or `&` line reads pre-`SHIFT` values. | — |
-| `CMD2016` | Error | `delayed-var-in-for-r-root` | `FOR /R "!DIR!"` evaluates its root path at parse time before delayed `!DIR!` expands. | — |
+| `CMD2016` | Error | `delayed-var-in-for-r-root` | `FOR /R "!DIR!"` evaluates its root path at parse time before delayed `!DIR!` expands. | `PUSHD`/`POPD` (`--unsafe-fixes`) |
 | `CMD2017` | Error | `double-caret-bang-in-quotes` | Double-caret `^^!` inside double quotes under `EnableDelayedExpansion` collapses `^^` and leaves `!` unescaped. | `^!` |
 | `CMD2018` | Warning | `unescaped-bang-in-command-args` | Unescaped literal `!` in non-`ECHO` command arguments is stripped or expanded under `EnableDelayedExpansion`. | — |
 | `CMD2019` | Error | `delayed-var-in-pipeline` | `!VAR!` inside a `cmd1 \| cmd2` pipeline fails to expand because pipe subshells launch with `/V:OFF`. | — |
 | `CMD2020` | Error | `endlocal-tunnel-failure` | Broken `ENDLOCAL` variable tunneling via `!VAR!` after `ENDLOCAL &` or `%VAR%` inside a `( ... )` block. | — |
-| `CMD2021` | Warning | `unset-var-colon-modifier-leak` | `%VAR:a=b%` or `%VAR:~0,1%` on an unset/empty variable leaks literal modifier text instead of `""`. | — |
-| `CMD2022` | Warning | `trailing-bs-in-quoted-arg` | Quoted external-command argument ending in `\` or `%~dp0` escapes the closing `"` under `CommandLineToArgvW`. | — |
-| `CMD2023` | Warning | `malformed-dir-path-join` | Redundant `\` in `%~dp0\...` or missing `\` separator after a `:~0,-1`-stripped directory variable. | Strip extra `\` |
+| `CMD2021` | Warning | `unset-var-colon-modifier-leak` | `%VAR:a=b%` or `%VAR:~0,1%` on an unset/empty variable leaks literal modifier text instead of `""`. | `IF DEFINED VAR` |
+| `CMD2022` | Warning | `trailing-bs-in-quoted-arg` | Quoted external-command argument ending in `\` or `%~dp0` escapes the closing `"` under `CommandLineToArgvW`. | `"...\"` -> `"...\."` |
+| `CMD2023` | Warning | `malformed-dir-path-join` | Redundant `\` in `%~dp0\...` or missing `\` separator after a `:~0,-1`-stripped directory variable. | Fix `\` join |
 | `CMD2024` | Warning | `quoted-numeric-if-compare` | Quoted operands in `IF "%X%" GEQ "40"` (`LSS`/`LEQ`/`GTR`/`GEQ`) force ASCII string comparison instead of integer math. | — |
 | `CMD2025` | Warning | `unquoted-equals-in-arg` | Unquoted `key=value` / `--flag=val` argument is silently split on `=` into two arguments by `cmd.exe`. | `"key=value"` |
+| `CMD2026` | Error | `leading-digit-env-var-percent` | Environment variable starting with a digit (`%7ZIP_VERSION%`) expands `%0`–`%9` positional parameter first. | `!7ZIP_VERSION!` |
+| `CMD2027` | Error | `mismatched-var-delimiters` | Mismatched `%VAR!` or `!VAR%` variable expansion delimiters never expand as intended. | `%VAR%` / `!VAR!` |
+| `CMD2028` | Error | `colon-slice-on-for-var` | Colon substring or substitution modifier (`%%A:~0,1%` or `%%A:a=b%`) used directly on a `FOR` loop variable. | Hoist `SET` (`--unsafe-fixes`) |
+| `CMD2029` | Warning | `spurious-caret-inside-quotes` | Caret escape (`^(`, `^)`, `^&`, `^\|`, `^<`, `^>`) inside double quotes preserves a literal `^` character. | Strip `^` (`--unsafe-fixes`) |
+| `CMD2030` | Warning | `impossible-var-slice-comparison` | `IF` compares a fixed-width `%VAR:~...%` substring slice against a longer literal (e.g. `"\\"`) or slices an empty variable. | `"\\"` -> `"\"` |
+| `CMD2031` | Error | `quoted-call-var-with-embedded-args` | Variable holding a command plus flags is invoked inside a single quote pair (`CALL "%CMD_WITH_ARGS%"`). | — |
 
 #### Control Flow, Labels, Subroutines, Pipes & `ERRORLEVEL` (`CMD3xxx`)
 
@@ -397,6 +405,10 @@ Supported directive clauses:
 | `CMD3011` | Info | `robocopy-errorlevel-trap` | `ROBOCOPY` exit codes `0`–`7` indicate success (`1` = files copied); checking `IF ERRORLEVEL 1` treats success as failure. | — |
 | `CMD3012` | Warning | `chained-if-else-binding` | Unparenthesized `IF c1 IF c2 (...) ELSE (...)` binds `ELSE` only to the inner `IF`, skipping `ELSE` when `c1` is false. | — |
 | `CMD3013` | Warning | `recursive-call-or-missing-ext-label` | Unconditional `CALL` recursion cycle (intra/cross-script) or missing `:label` in an external `CALL` target. | — |
+| `CMD3014` | Warning | `setlocal-swallows-exported-env` | `SETLOCAL` without `ENDLOCAL` discards `PATH` or environment exports when the script returns. | `ENDLOCAL & SET` (`--unsafe-fixes`) |
+| `CMD3015` | Warning | `for-f-swallows-command-errorlevel` | Checking `ERRORLEVEL` after `FOR /F ... IN ('cmd')` misses failures when `'cmd'` produces no stdout. | — |
+| `CMD3016` | Info | `unbounded-loop-arg-accumulation` | `FOR` loop appends unbounded items into an argument variable (`SET "ACC=!ACC! ..."`), risking the 8,191-char limit. | — |
+| `CMD3017` | Warning | `caller-context-var-clobber` | Clobbering shared caller frame variables (`SCRIPT_DIR`, `THIS_FILE`, `LIBSCRIPT_ROOT_DIR`, or `STACK`) across `CALL`. | — |
 
 #### Built-In Command Footguns, Safety & Style (`CMD4xxx`)
 
@@ -412,12 +424,19 @@ Supported directive clauses:
 | `CMD4008` | Warning | `choice-default-not-in-choices` | `CHOICE /D` default key is not present in the `/C` choice list. | — |
 | `CMD4009` | Warning | `ambiguous-multifile-copy-dest` | `COPY` or `MOVE` with multiple sources into a destination not ending with `\` is ambiguous if the directory is missing. | — |
 | `CMD4010` | Style | `prefer-rem-over-double-colon` | Prefer standard `REM` over `::` label-comment syntax. | — |
-| `CMD4011` | Warning | `for-f-non-trailing-space-delim` | `FOR /F` `delims=` contains a non-trailing space that `cmd.exe` drops or misparses. | — |
+| `CMD4011` | Warning | `for-f-non-trailing-space-delim` | `FOR /F` `delims=` contains a non-trailing space that `cmd.exe` drops or misparses. | Reorder `delims= ` |
 | `CMD4012` | Error | `for-f-cmd-c-quote-stripping` | `FOR /F` command `IN ('"prog" ... "arg"')` triggers `cmd.exe /c` outer-quote stripping. | `('""...""')` |
-| `CMD4013` | Warning | `forward-slash-in-cmd-builtin` | Forward slash `/` in path operand to `cmd.exe` file built-in or `FINDSTR` is misparsed as a switch. | — |
+| `CMD4013` | Warning | `forward-slash-in-cmd-builtin` | Forward slash `/` in path operand to `cmd.exe` file built-in or `FINDSTR` is misparsed as a switch. | `/` -> `\` |
 | `CMD4014` | Info | `start-b-missing-stdin-nul` | `START /B` without `<NUL` inherits parent `stdin` and can deadlock background workers. | `... <NUL` |
-| `CMD4015` | Info | `non-idempotent-mkdir-or-mklink` | Unguarded `MKDIR`/`MD` without `IF NOT EXIST` or `2>NUL`, or `IF NOT EXIST` with `MKLINK /J` dangling junction trap. | — |
+| `CMD4015` | Info | `non-idempotent-mkdir-or-mklink` | Unguarded `MKDIR`/`MD` without `IF NOT EXIST` or `2>NUL`, or `IF NOT EXIST` with `MKLINK /J` dangling junction trap. | `IF NOT EXIST` / `RD` |
 | `CMD4016` | Info | `unguarded-path-append` | Unguarded `SET "PATH=...;%PATH%"` duplicates `PATH` entries on repeated invocations. | — |
+| `CMD4017` | Warning | `findstr-unanchored-space-or-var` | `FINDSTR` pattern with spaces or variable expansion without `/C:` splits on spaces into disjunctive `OR` terms. | `/C:"..."` |
+| `CMD4018` | Error | `for-f-backslash-escape-in-options` | C-style `\t`, `\n`, `\r`, or `\0` inside `FOR /F` `delims=` or `eol=` is treated as literal `\` and letter delimiters. | Strip `delims= \t` |
+| `CMD4019` | Warning | `awk-gawk-backslash-var-escape` | `awk`/`gawk` `-v` assignment uses a reserved `gawk` built-in name (`exp`, `log`, ...) or unnormalized Windows `\` path. | `!VAR:\=/!` |
+| `CMD4020` | Info | `unchecked-atomic-move-sharing-race` | Unchecked `MOVE` of a freshly written `.tmp` staging file can fail transiently under Windows file-scanner locks. | — |
+| `CMD4021` | Info | `same-second-random-temp-collision` | Concurrent `START /B` script constructs temporary paths with single `%RANDOM%` (1-second `srand` seed collision). | — |
+| `CMD4022` | Warning | `unguarded-temp-var-expansion` | Path starting with `%TEMP%\` or `%TMP%\` without verifying `TEMP`/`TMP` resolves to drive root `\...` when unset. | — |
+| `CMD4023` | Info | `win32-crlf-stdout-in-posix-bridge` | POSIX `sh -c` bridge captures `$(jq ...)` output from native Win32 `.exe` without stripping trailing `\r` (`CRLF`). | — |
 
 #### MS-DOS `COMMAND.COM` Portability Rules (`CMD5xxx`, active with `--dialect dos622`)
 
@@ -588,9 +607,9 @@ Add `win-cmd-rs` to your `Cargo.toml` (disable default features for `#![no_std]`
 
 ```toml
 [dependencies]
-win-cmd-rs = "0.0.1"
+win-cmd-rs = "0.0.2"
 # Or for `#![no_std]` + `alloc` targets (MS-DOS DJGPP, kernels, sandboxes):
-# win-cmd-rs = { version = "0.0.1", default-features = false }
+# win-cmd-rs = { version = "0.0.2", default-features = false }
 ```
 
 ### Executing Commands & Scripts in an In-Memory Sandbox
@@ -805,7 +824,7 @@ win-cmd-rs/
 │   │   └── shims_admin.rs      # XCOPY, ROBOCOPY, ATTRIB, CHOICE (NT & DOS 6.x), TIMEOUT, REG, HOSTNAME, WHOAMI
 │   ├── linter/
 │   │   ├── mod.rs              # `wincheck` VFS-aware analyzer & `lint_script` / `rewrite_script` entrypoints
-│   │   ├── rules.rs            # 84-rule catalog (`CMD0001`–`CMD5010`), RuleMetadata & FixApplicability
+│   │   ├── rules.rs            # 102-rule catalog (`CMD0001`–`CMD5010`), RuleMetadata & FixApplicability
 │   │   ├── directives.rs       # Inline `REM wincheck` disable/enable/source-path directive parser
 │   │   ├── formatters.rs       # TTY, GCC, JSON, SARIF & Myers/LCS unified diff formatters
 │   │   ├── rewriter.rs         # Composable 5-pass lossless CstRewriter respecting dialects & suppressions
@@ -827,7 +846,7 @@ win-cmd-rs/
 │       └── repl.rs             # Unified streaming `ByteStreamBufRead` REPL, `/F:ON` completion & ANSI colors
 └── tests/
     ├── cli_binaries.rs         # Subprocess integration tests for `wincmd` and `wincheck` binaries
-    ├── doc_and_quality_gates.rs# 100% doc-completeness, 84-rule catalog & anti-pattern gates across workspace
+    ├── doc_and_quality_gates.rs# 100% doc-completeness, 102-rule catalog & anti-pattern gates across workspace
     └── property_invariants.rs  # AST/CST, FAT timestamp, 8.3 name, PSP tail, OEM codepage & rewriter properties
 ```
 

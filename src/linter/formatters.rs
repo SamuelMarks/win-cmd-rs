@@ -479,7 +479,8 @@ fn format_sarif(diagnostics: &[Diagnostic], source_map: &SourceMap) -> String {
         ));
     }
     format!(
-        r#"{{"$schema":"https://json.schemastore.org/sarif-2.1.0.json","version":"2.1.0","runs":[{{"tool":{{"driver":{{"name":"wincheck","version":"0.1.0","rules":[{}]}}}},"results":[{}]}}]}}{LF}"#,
+        r#"{{"$schema":"https://json.schemastore.org/sarif-2.1.0.json","version":"2.1.0","runs":[{{"tool":{{"driver":{{"name":"wincheck","version":"{}","rules":[{}]}}}},"results":[{}]}}]}}{LF}"#,
+        env!("CARGO_PKG_VERSION"),
         rules_meta.join(","),
         results.join(",")
     )

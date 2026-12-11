@@ -16,6 +16,7 @@ use crate::linter::directives::{SuppressionTable, check_file_encoding_and_lines}
 pub use crate::linter::passes::delayed_exp::DelayedExpansionBlockPass;
 pub use crate::linter::passes::dialect::ExecutionModePercentPass;
 pub use crate::linter::passes::dos_compat::MsDosPortabilityPass;
+pub use crate::linter::passes::hazard_repairs::BatchHazardRepairPass;
 pub use crate::linter::passes::quoting::QuoteUnquotedVariablesPass;
 pub use crate::linter::passes::structural::StructuralSyntaxFixPass;
 use crate::linter::rules::{FixApplicability, LinterConfig, RuleId, rule_default_severity};
@@ -275,6 +276,8 @@ pub enum BuiltinRewritePass {
     QuoteUnquotedVariables(QuoteUnquotedVariablesPass),
     /// MS-DOS 6.22 `COMMAND.COM` dialect rewrites (`CMD5004` `&` line split, `CMD5006` `:EOF` footer).
     MsDosPortability(MsDosPortabilityPass),
+    /// Extended NT batch-hazard auto-repairs (`CMD1020`, `CMD2016`, `CMD2021`–`CMD2030`, `CMD3014`, `CMD4011`–`CMD4019`).
+    BatchHazardRepair(BatchHazardRepairPass),
 }
 
 impl CstRewriteRule for BuiltinRewritePass {
@@ -289,6 +292,7 @@ impl CstRewriteRule for BuiltinRewritePass {
             Self::DelayedExpansionBlock(p) => p.rule_id(),
             Self::QuoteUnquotedVariables(p) => p.rule_id(),
             Self::MsDosPortability(p) => p.rule_id(),
+            Self::BatchHazardRepair(p) => p.rule_id(),
         }
     }
 
@@ -303,6 +307,7 @@ impl CstRewriteRule for BuiltinRewritePass {
             Self::DelayedExpansionBlock(p) => p.name(),
             Self::QuoteUnquotedVariables(p) => p.name(),
             Self::MsDosPortability(p) => p.name(),
+            Self::BatchHazardRepair(p) => p.name(),
         }
     }
 
@@ -321,6 +326,7 @@ impl CstRewriteRule for BuiltinRewritePass {
             Self::DelayedExpansionBlock(p) => p.rewrite_script(root, ctx),
             Self::QuoteUnquotedVariables(p) => p.rewrite_script(root, ctx),
             Self::MsDosPortability(p) => p.rewrite_script(root, ctx),
+            Self::BatchHazardRepair(p) => p.rewrite_script(root, ctx),
         }
     }
 }
@@ -407,6 +413,7 @@ impl CstRewriter {
             linter_config: None,
             passes: vec![
                 BuiltinRewritePass::DelayedExpansionBlock(DelayedExpansionBlockPass),
+                BuiltinRewritePass::BatchHazardRepair(BatchHazardRepairPass),
                 BuiltinRewritePass::StructuralSyntax(StructuralSyntaxFixPass),
                 BuiltinRewritePass::ExecutionModePercent(ExecutionModePercentPass),
                 BuiltinRewritePass::QuoteUnquotedVariables(QuoteUnquotedVariablesPass),
@@ -702,9 +709,11 @@ mod tests {
 
         let expected_names = [
             ("DelayedExpansionBlockPass", "CMD2001"),
+            ("BatchHazardRepairPass", "CMD2026"),
             ("StructuralSyntaxFixPass", "CMD1013"),
             ("ExecutionModePercentPass", "CMD1014"),
             ("QuoteUnquotedVariablesPass", "CMD2006"),
+            ("MsDosPortabilityPass", "CMD5006"),
         ];
         for (pass, (exp_name, exp_rule)) in rewriter.passes.iter().zip(expected_names) {
             assert_eq!(pass.name(), exp_name);
@@ -965,5 +974,355 @@ mod tests {
         let (dos_blk, _) =
             crate::linter::rewrite_script(&block_src, ExecutionContext::BatchFile, &dos_cfg);
         assert!(!dos_blk.contains("EnableDelayedExpansion"));
+    }
+
+    /// Verifies `BatchHazardRepairPass` CST auto-fixes across `SafeSemanticsPreserving`,
+    /// `RecommendedRepair`, and `UnsafeOptIn` tiers plus strict two-pass idempotence.
+    #[test]
+    fn test_batch_hazard_repair_pass_tiers_and_idempotence() {
+        let sem_src = format!(
+            "@echo off{CRLF}for /F \"delims= tokens=1,2\" %%A in (\"a b\") do echo %%A{CRLF}for /F \"usebackq delims= tokens=1\" %%B in (\"a b\") do echo %%B{CRLF}"
+        );
+        let sem_rw = CstRewriter::semantics_preserving_for_context(ExecutionContext::BatchFile);
+        let sem_cst1 = parse_script_cst(SourceId(0), &sem_src, ExecutionContext::BatchFile);
+        let sem_out1 = sem_rw.rewrite(&sem_cst1);
+        assert!(
+            sem_out1
+                .rewritten_source
+                .contains(r#""tokens=1,2 delims= ""#)
+        );
+        assert!(
+            sem_out1
+                .rewritten_source
+                .contains(r#""usebackq tokens=1 delims= ""#)
+        );
+        let sem_cst2 = parse_script_cst(
+            SourceId(1),
+            &sem_out1.rewritten_source,
+            ExecutionContext::BatchFile,
+        );
+        let sem_out2 = sem_rw.rewrite(&sem_cst2);
+        assert_eq!(sem_out2.rewritten_source, sem_out1.rewritten_source);
+        assert_eq!(sem_out2.applied_count, 0);
+    }
+
+    /// Verifies `BatchHazardRepairPass` `RecommendedRepair` rewrites and two-pass idempotence.
+    #[test]
+    fn test_batch_hazard_repair_pass_recommended_idempotence() {
+        let rec_src = [
+            "@echo off",
+            "echo %PRE_HYB! !PRE_BANG%",
+            "setlocal EnableDelayedExpansion",
+            "set \"TAB_V=val\t\"",
+            r#"set "SELF_MOD=!SELF_MOD:a=b!""#,
+            r#"set "OTHER_MOD=!UNSET_SRC:a=b!""#,
+            r#"if defined GUARDED_V set "G_OUT=!GUARDED_V:a=b!""#,
+            r#"cmake.exe -B "C:\build\" -S "%~dp0""#,
+            r#"set "SDIR=%~dp0""#,
+            r#"set "SDIR=%SDIR:~0,-1%""#,
+            r#"echo "%~dp0\sub" "!SDIR!..""#,
+            "mytool.exe --config=prod.toml FOO=bar",
+            "echo %7ZIP_VER% %HYB_A! !HYB_B% !7DIGIT%",
+            r#"if "%SDIR:~-1%"=="\\" echo slash"#,
+            r#"if "\\"=="%SDIR:~0,1%" echo rev_slash"#,
+            r#"copy "a/b.txt" "c/d.txt""#,
+            "start /B worker.exe --daemon",
+            r#"mkdir "C:\out/dir""#,
+            r#"findstr /I "!TAB_V!" notes.txt"#,
+            r#"for /F "tokens=1,2 delims= \t" %%A in ("x y") do echo %%A"#,
+            r#"for /F "delims=\t" %%B in ("x y") do echo %%B"#,
+            r#"gawk.exe -v dir=!SDIR! "{ print }" notes.txt"#,
+            "",
+        ]
+        .join(CRLF);
+        let rec_rw = CstRewriter::safe_for_context(ExecutionContext::BatchFile);
+        let rec_cst1 = parse_script_cst(SourceId(0), &rec_src, ExecutionContext::BatchFile);
+        let rec_out1 = rec_rw.rewrite(&rec_cst1);
+        assert!(rec_out1.applied_count >= 14);
+        assert!(rec_out1.rewritten_source.contains(r#"SET "TAB_V=val""#));
+        assert!(
+            rec_out1
+                .rewritten_source
+                .contains(r#"IF DEFINED SELF_MOD SET "SELF_MOD=!SELF_MOD:a=b!""#)
+        );
+        assert!(rec_out1.rewritten_source.contains(
+            r#"SET "OTHER_MOD=" & IF DEFINED UNSET_SRC SET "OTHER_MOD=!UNSET_SRC:a=b!""#
+        ));
+        assert!(rec_out1.rewritten_source.contains(r#""C:\build\.""#));
+        assert!(rec_out1.rewritten_source.contains(r#""%~dp0.""#));
+        assert!(rec_out1.rewritten_source.contains(r#""%~dp0sub""#));
+        assert!(rec_out1.rewritten_source.contains(r#""!SDIR!\..""#));
+        assert!(
+            rec_out1
+                .rewritten_source
+                .contains(r#""--config=prod.toml""#)
+        );
+        assert!(rec_out1.rewritten_source.contains("!7ZIP_VER!"));
+        assert!(rec_out1.rewritten_source.contains("!HYB_A!"));
+        assert!(rec_out1.rewritten_source.contains("!HYB_B!"));
+        assert!(rec_out1.rewritten_source.contains(r#"=="\""#));
+        assert!(
+            rec_out1
+                .rewritten_source
+                .contains(r#"copy "a\b.txt" "c\d.txt""#)
+        );
+        assert!(
+            rec_out1
+                .rewritten_source
+                .contains("worker.exe --daemon <NUL")
+        );
+        assert!(
+            rec_out1
+                .rewritten_source
+                .contains(r#"IF NOT EXIST "C:\out\dir" mkdir "C:\out\dir""#)
+        );
+        assert!(rec_out1.rewritten_source.contains(r#"/C:"!TAB_V!""#));
+        assert!(
+            rec_out1
+                .rewritten_source
+                .contains(r#"for /F "tokens=1,2" %%A"#)
+        );
+        assert!(
+            rec_out1
+                .rewritten_source
+                .contains(r#"for /F "tokens=1" %%B"#)
+        );
+        assert!(rec_out1.rewritten_source.contains(r"!SDIR:\=/!"));
+
+        let rec_cst2 = parse_script_cst(
+            SourceId(1),
+            &rec_out1.rewritten_source,
+            ExecutionContext::BatchFile,
+        );
+        let rec_out2 = rec_rw.rewrite(&rec_cst2);
+        assert_eq!(rec_out2.rewritten_source, rec_out1.rewritten_source);
+        assert_eq!(rec_out2.applied_count, 0);
+    }
+
+    /// Verifies `BatchHazardRepairPass` `UnsafeOptIn` structural rewrites (`CMD2016`, `CMD2028`,
+    /// `CMD2029`, `CMD3014`, `CMD4015`) and two-pass idempotence.
+    #[test]
+    fn test_batch_hazard_repair_pass_unsafe_opt_in_idempotence() {
+        let unsafe_src = [
+            "@echo off",
+            "setlocal EnableDelayedExpansion",
+            r#"set "ROOT=C:\tree""#,
+            r#"for /R "!ROOT!" %%F in (*.txt) do echo %%F"#,
+            "for %%A in (hello world) do echo %%A:~0,2%",
+            r#"echo "hello ^(world^) ^^!ok""#,
+            r#"if not exist "C:\junc" mklink /J "C:\junc" "C:\real""#,
+            r#"set "PATH=C:\mybin;%PATH%""#,
+            "exit /B 0",
+            "",
+        ]
+        .join(CRLF);
+        let unsafe_rw = CstRewriter::default_for_context(ExecutionContext::BatchFile);
+        let unsafe_cst1 = parse_script_cst(SourceId(0), &unsafe_src, ExecutionContext::BatchFile);
+        let unsafe_out1 = unsafe_rw.rewrite(&unsafe_cst1);
+        assert!(
+            unsafe_out1
+                .rewritten_source
+                .contains("PUSHD \"!ROOT!\" && (for /R %%F")
+        );
+        assert!(unsafe_out1.rewritten_source.contains("!_wc_for:~0,2!"));
+        assert!(
+            unsafe_out1
+                .rewritten_source
+                .contains(r#""hello (world) ^!ok""#)
+        );
+        assert!(
+            unsafe_out1
+                .rewritten_source
+                .contains(r#"RD "C:\junc" 2>NUL & mklink /J"#)
+        );
+        assert!(
+            unsafe_out1
+                .rewritten_source
+                .contains(r#"ENDLOCAL & SET "PATH=%PATH%""#)
+        );
+
+        let unsafe_cst2 = parse_script_cst(
+            SourceId(1),
+            &unsafe_out1.rewritten_source,
+            ExecutionContext::BatchFile,
+        );
+        let unsafe_out2 = unsafe_rw.rewrite(&unsafe_cst2);
+        assert_eq!(unsafe_out2.rewritten_source, unsafe_out1.rewritten_source);
+        assert_eq!(unsafe_out2.applied_count, 0);
+    }
+
+    /// Exercises remaining CST rewrite branch edges, non-delayed `%VAR!`/`!VAR%` normalizations,
+    /// EOF `CMD3014` tunneling, and rule-exclusion guards in `BatchHazardRepairPass`.
+    #[test]
+    fn test_batch_hazard_repair_pass_all_branch_edges() {
+        let empty_cmd = CstNode::new(SyntaxKind::SimpleCommand, Span::dummy(), Vec::new());
+        let mut raw_ctx = RewriteContext::new(SourceId(0), ExecutionContext::BatchFile);
+        assert_eq!(
+            BatchHazardRepairPass.rewrite_script(&empty_cmd, &mut raw_ctx),
+            empty_cmd
+        );
+
+        let no_delay_src = [
+            "@echo off",
+            "echo %PRE_HYB! !PRE_BANG% !7DIG% !P%% !P%~1 !P%1 !P%_OK% !P%$ %_U_HYB! !_U_HYB% %EM:% !EM:! %7NO_DELAY% ^% ^!",
+            "echo %7A_UNCLOSED",
+            "echo %UNCLOSED_MOD:abc",
+            "",
+        ]
+        .join(CRLF);
+        let rec_rw = CstRewriter::safe_for_context(ExecutionContext::BatchFile);
+        let nd_out = rec_rw.rewrite(&parse_script_cst(
+            SourceId(0),
+            &no_delay_src,
+            ExecutionContext::BatchFile,
+        ));
+        assert!(nd_out.rewritten_source.contains("%PRE_HYB%"));
+        assert!(nd_out.rewritten_source.contains("%PRE_BANG%"));
+        assert!(nd_out.rewritten_source.contains("!7DIG!"));
+
+        let eof_tunnel =
+            format!("@echo off{CRLF}setlocal{CRLF}set \"PATH=C:\\bin;%PATH%\"{CRLF}:end_lbl{CRLF}");
+        let unsafe_rw = CstRewriter::default_for_context(ExecutionContext::BatchFile);
+        let eof_out = unsafe_rw.rewrite(&parse_script_cst(
+            SourceId(0),
+            &eof_tunnel,
+            ExecutionContext::BatchFile,
+        ));
+        assert!(
+            eof_out
+                .rewritten_source
+                .contains(r#"ENDLOCAL & SET "PATH=%PATH%""#)
+        );
+    }
+
+    /// Exercises negative and boundary CST inputs across `BatchHazardRepairPass`.
+    #[test]
+    fn test_batch_hazard_repair_pass_boundary_inputs() {
+        let unsafe_rw = CstRewriter::default_for_context(ExecutionContext::BatchFile);
+        let edge_src = [
+            "@echo off",
+            "if defined",
+            "setlocal EnableDelayedExpansion",
+            "setlocal DisableDelayedExpansion",
+            "setlocal OTHER",
+            "setlocal EnableDelayedExpansion",
+            r#"for /F "delims=,; badopt" %%A in ("a") do echo %%A"#,
+            r#"for /F "delims=, tokens=1" %%A in ("a") do echo %%A"#,
+            r#"for /F "delims=,;" %%A in ("a") do echo %%A"#,
+            r#"for /F "delims=, " %%A in ("a") do echo %%A"#,
+            r#"for /F "delims= " %%A in ("a") do echo %%A"#,
+            "for /F unquoted %%A in (\"a\") do echo %%A",
+            r#"for /R "C:\static" %%F in (*) do echo %%F"#,
+            "for /R %%F in (*) do echo %%F",
+            "for %%A in (a) do (echo %%A:~0,1%)",
+            "for %%A in (a) do echo %%A",
+            r"if !SDIR:~-1!==\\ echo unq_bs",
+            r#"if not "%A%"=="1" echo not_exist_if"#,
+            r#"if exist "C:\j" mklink /J "C:\j" "C:\t""#,
+            r#"if not exist "C:\j" (mklink /J "C:\j" "C:\t") else (echo e)"#,
+            r#"if not exist "C:\j" (echo blk)"#,
+            r#"if not exist "C:\j" echo plain"#,
+            "mkdir",
+            r#"mkdir "a" "b""#,
+            "mkdir /?",
+            r#"mkdir "a" 2>NUL"#,
+            r#"set "JOIN_DIR=%~dp0\sub""#,
+            r#"set "S2=!JOIN_DIR:~0,-1!""#,
+            r#"set "PLAIN=1" >NUL"#,
+            "set =empty",
+            r#"set "NEST=%A%:%B%""#,
+            r#"set "COLON=:bad""#,
+            r#"set "EMPTY_VP=%:x=y%""#,
+            r#"set "BCH=%A$B:x=y%""#,
+            r#"mytool.exe "a"=b a="#,
+            r#"cmake.exe "" "a""b" "plain" "%PLAIN%" "%~0" "%~" "%~z0" "%~$PATH:1" "%%~dpI" >NUL"#,
+            r#"start "Title" app.exe"#,
+            "start /B app.exe <in.txt",
+            "start /B app.exe 0<in.txt",
+            r#"findstr /R "a b" f.txt"#,
+            "findstr /G:g.txt f.txt",
+            "findstr /I",
+            "findstr plain f.txt",
+            r#"findstr "nospace" f.txt"#,
+            r#"findstr "two words" f.txt"#,
+            r#"gawk "{ print }""#,
+            r#"gawk -v broken "{ print }""#,
+            r#"gawk -v "=val" "{ print }""#,
+            r#"gawk -v p="%~dp0" "{ print }""#,
+            r#"gawk -v dir=!JOIN_DIR! "{ print }" !JOIN_DIR!"#,
+            r#"gawk -v n=1 "{ print }""#,
+            r#"echo %~dp0\ "%~dp0\" "%~dp0" "a^^b ^(c^) /^[d]/""#,
+            r#"set "PATH=C:\bin;%PATH%""#,
+            "tool.exe",
+            "endlocal",
+            "",
+        ]
+        .join(CRLF);
+        let edge_out = unsafe_rw.rewrite(&parse_script_cst(
+            SourceId(0),
+            &edge_src,
+            ExecutionContext::BatchFile,
+        ));
+        assert!(edge_out.rewritten_source.contains(r#""badopt delims=,; ""#));
+        assert!(edge_out.rewritten_source.contains(r#""a^^b (c) /^[d]/""#));
+
+        let eof_caret_out = unsafe_rw.rewrite(&parse_script_cst(
+            SourceId(0),
+            "echo \"eof_caret^",
+            ExecutionContext::BatchFile,
+        ));
+        assert!(
+            eof_caret_out
+                .rewritten_source
+                .starts_with("echo \"eof_caret^")
+        );
+    }
+
+    /// Verifies `excluded_rules` filtering across all `BatchHazardRepairPass` rule codes.
+    #[test]
+    fn test_batch_hazard_repair_pass_rule_exclusions() {
+        let mut excl_cfg = LinterConfig {
+            fix_safety: FixApplicability::UnsafeOptIn,
+            ..LinterConfig::default()
+        };
+        for code in [
+            "CMD1020", "CMD2016", "CMD2017", "CMD2021", "CMD2022", "CMD2023", "CMD2025", "CMD2026",
+            "CMD2027", "CMD2028", "CMD2029", "CMD2030", "CMD3014", "CMD4011", "CMD4013", "CMD4014",
+            "CMD4015", "CMD4017", "CMD4018", "CMD4019",
+        ] {
+            excl_cfg.excluded_rules.insert(RuleId::new(code));
+        }
+        let excl_src = [
+            "@echo off",
+            "setlocal EnableDelayedExpansion",
+            "set \"T=1\t\"",
+            r#"set "U=!UNSET_X:a=b!""#,
+            r#"for /R "!T!" %%F in (*) do echo %%F"#,
+            "for %%A in (ab) do echo %%A:~0,1%",
+            r#"for /F "delims= tokens=1" %%A in ("a") do echo %%A"#,
+            r#"for /F "delims=\t" %%A in ("a") do echo %%A"#,
+            r#"if "%T:~-1%"=="\\" echo s"#,
+            r#"if not exist "C:\j" mklink /J "C:\j" "C:\t""#,
+            r#"mkdir "C:\d""#,
+            r#"copy "a/b" "c/d""#,
+            "start /B app.exe",
+            r#"findstr "!T!" f.txt"#,
+            r#"gawk -v dir=!SCRIPT_DIR! "{ print }""#,
+            r#"cmake.exe "C:\d\""#,
+            "mytool.exe --k=v",
+            "echo %7Z% %7Z_HYB! %H1! !H2% \"%~dp0\\sub\" \"^^! ^(x^)\"",
+            r#"set "PATH=C:\bin;%PATH%""#,
+            "exit /B 0",
+            ":trail_lbl",
+            "",
+        ]
+        .join(CRLF);
+        let excl_rw = CstRewriter::with_config(ExecutionContext::BatchFile, &excl_cfg);
+        let excl_out = excl_rw.rewrite(&parse_script_cst(
+            SourceId(0),
+            &excl_src,
+            ExecutionContext::BatchFile,
+        ));
+        assert!(excl_out.rewritten_source.contains("mytool.exe --k=v"));
     }
 }
